@@ -1,530 +1,566 @@
+"""Screener Saham Indonesia (versi baru) — halaman Streamlit.
 
-import streamlit as st
-import yfinance as yf
+Taruh di folder pages/ bersama folder screener_baru/.
+"""
+from __future__ import annotations
+
+import datetime as dt
+import os
+from zoneinfo import ZoneInfo
+
 import pandas as pd
 import requests
-import datetime
-import pytz
-import numpy as np
+import streamlit as st
+
+from screener_baru import data as dm
+from screener_baru import signal_log as sl
+from screener_baru.backtest import BacktestParams
+from screener_baru.engine import MIN_SAMPLE, Strategy, active_dates, align, run, strategy_from_preset
+from screener_baru.presets import PRESET_BY_NAME, PRESETS
+from screener_baru.screener import DEFAULT_CRITERIA, prepare, signal_mask
+
+WIB = ZoneInfo("Asia/Jakarta")
+MARKET_FINAL = dt.time(16, 15)  # setelah jam ini candle hari itu dianggap final (ubah bila perlu)
+ALL, MANUAL = "Semua paket", "Manual (-)"
+
+st.set_page_config(page_title="Screener Saham (Baru)", layout="wide")
+st.title("Screener Saham Indonesia (Baru)")
 
 
+# ------------------------------------------------------------------ helper
+def market_is_final(now: dt.datetime) -> bool:
+    return now.weekday() >= 5 or now.time() >= MARKET_FINAL
 
-TOKEN = "8639573881:AAHQfo4YEqjFVMMurZD4-gS416UrMbukGsE"
-CHAT_ID = "-1003724967633"
 
-MAX_SCORE = 500
+def get_secret(name: str) -> str:
+    try:
+        v = st.secrets.get(name)
+        if v:
+            return str(v)
+    except Exception:
+        pass
+    return os.environ.get(name, "")
 
-# =========================
-# TELEGRAM
-# =========================
-def send_telegram(msg):
-    url = f"https://api.telegram.org/bot{TOKEN}/sendMessage"
-    requests.post(url, data={"chat_id": CHAT_ID, "text": msg,"parse_mode": "HTML"})
 
-def format_telegram(df):
-    no = 0
+def send_telegram(msg: str) -> tuple[bool, str]:
+    token, chat = get_secret("TELEGRAM_TOKEN"), get_secret("TELEGRAM_CHAT_ID")
+    if not token or not chat:
+        return False, "TELEGRAM_TOKEN / TELEGRAM_CHAT_ID belum diisi (Settings -> Secrets)."
+    try:
+        r = requests.post(
+            f"https://api.telegram.org/bot{token}/sendMessage",
+            data={"chat_id": chat, "text": msg, "parse_mode": "HTML"},
+            timeout=15,
+        )
+        return (r.ok, "" if r.ok else r.text[:200])
+    except Exception as e:  # noqa: BLE001
+        return False, str(e)
 
+
+def format_telegram(df: pd.DataFrame) -> str:
+    now = dt.datetime.now(WIB).strftime("%Y-%m-%d %H:%M")
     if df.empty:
         return "Tidak ada sinyal hari ini"
-
-    indonesia_tz = pytz.timezone('Asia/Jakarta')
-    now = datetime.datetime.now(indonesia_tz).strftime("%Y-%m-%d %H:%M")
-
-    msg = f"<b>🚨 SIGNAL TRADE 🚨</b>\n{now}\n"
-    msg += "━━━━━━━━━━━━━━\n"
-
-    for _, row in df.head(5).iterrows():
-
-        warning = row["Warning"] if "Warning" in df.columns else ""
-
-        if warning:
-            ticker = f"{row['Ticker'].replace('.JK','')} {warning}"
-        else:
-            ticker = row["Ticker"].replace(".JK", "")
-
-        no += 1
-        msg += f"<b>{no}. {ticker}</b>\n"
-
+    msg = f"<b>🚨 SIGNAL TRADE 🚨</b>\n{now}\n━━━━━━━━━━━━━━\n"
+    for n, (_, r) in enumerate(df.head(10).iterrows(), 1):
+        w = f" {r['Warning']}" if r.get("Warning") else ""
+        scr = f" — {r['Screener']}" if r.get("Screener") not in (None, "-") else ""
+        msg += f"<b>{n}. {r['Ticker']}{w}</b>{scr} (TP {r['TP (%)']:g}%)\n"
     msg += (
         "\n<b>⚠️ Menandakan saham dengan risiko tinggi / volatilitas tinggi</b>\n"
-        "\n<b>📌 Entry</b>\n"
-        "Pre-closing (bid 3-5 tick di atas IEP)\n\n"
-        "<b>🎯 Target</b>\n"
-        "TP fleksibel (bisa >1% / ARA)\n\n"
-        "<b>🛑 Risiko</b>\n"
-        "CL jika bertahan di bawah support hingga penutupan\n\n"
-        "<b>ℹ️ Disclaimer</b>\n"
-        "Bukan rekomendasi investasi. Lakukan analisa mandiri.\n"
+        "\n<b>📌 Entry</b>\nPre-closing (bid 3-5 tick di atas IEP)\n"
+        "\n<b>🛑 Risiko</b>\nCL jika bertahan di bawah support TF15 hingga penutupan\n"
+        "\n<b>ℹ️ Disclaimer</b>\nBukan rekomendasi investasi. Lakukan analisa mandiri.\n"
     )
-
     return msg
 
 
-# =========================
-# LOAD CSV
-# =========================
-def load_csv_today(file):
-
-    file.seek(0)
-
-    df = pd.read_csv(
-        file,
-        dtype=str,
-        encoding="latin1",
-        engine="python",
-        keep_default_na=False
-    )
-
-    # =========================
-    # HAPUS HEADER DOBEL
-    # =========================
-    df = df[df["Code"] != "Code"]
-
-    # =========================
-    # HAPUS KOLOM TIDAK PERLU
-    # =========================
-    drop_cols = [col for col in df.columns if "Unnamed" in col]
-
-    df = df.drop(columns=drop_cols)
-
-    # =========================
-    # CLEAN
-    # =========================
-    for col in df.columns:
-
-        df[col] = (
-            df[col]
-            .astype(str)
-            .str.strip()
-            .str.replace(",", "", regex=False)
-            .str.replace("¡ã", "", regex=False)
-            .str.replace("¡è", "", regex=False)
-            .str.replace('"', '', regex=False)
-        )
-
-    # =========================
-    # NUMERIC
-    # =========================
-    num_cols = [
-        "Last",
-        "Prev",
-        "Open",
-        "High",
-        "Low",
-        "Value(M)",
-        "Volume",
-        "Freq"
-    ]
-
-    for col in num_cols:
-
-        df[col] = pd.to_numeric(
-            df[col],
-            errors="coerce"
-        )
-
-    # =========================
-    # VOLUME LOT -> SHARE
-    # =========================
-    df["Volume"] = df["Volume"] * 100
-
-    # =========================
-    # FINAL
-    # =========================
-    df["Ticker"] = df["Code"] + ".JK"
-    df["Close"] = df["Last"]
-
-    return df[
-        ["Ticker", "Open", "High", "Low", "Close", "Volume"]
-    ]
-# =========================
-# YAHOO
-# =========================
-@st.cache_data(ttl=600)
-def get_data(tickers):
-
-    return yf.download(
-        tickers=" ".join(tickers),
-        period="5y",
-        group_by="ticker",
-        progress=False,
-        auto_adjust=False
-    )
-
-
-# =========================
-# MERGE
-# =========================
-def merge_today(data, df_today):
-
-    combined = {}
-
-    today_date = pd.Timestamp.today().normalize()
-
-    for _, row in df_today.iterrows():
-
-        ticker = row["Ticker"]
-
-        if ticker not in data:
-            continue
-
-        hist = data[ticker].copy()
-
-        if hist.empty:
-            continue
-
-        # =========================
-        # FIX DATE
-        # =========================
-        hist.index = pd.to_datetime(hist.index)
-
-        try:
-            hist.index = hist.index.tz_localize(None)
-        except:
-            pass
-
-        hist.index = hist.index.normalize()
-
-        # =========================
-        # HAPUS ROW HARI INI
-        # =========================
-        hist = hist[hist.index != today_date]
-
-        # =========================
-        # ROW BARU
-        # =========================
-        new_row = pd.DataFrame({
-            "Open": [float(row["Open"])],
-            "High": [float(row["High"])],
-            "Low": [float(row["Low"])],
-            "Close": [float(row["Close"])],
-            "Adj Close": [float(row["Close"])],
-            "Volume": [float(row["Volume"])]
-        }, index=[today_date])
-
-        # =========================
-        # PASTIKAN INDEX SAMA TIPE
-        # =========================
-        new_row.index = pd.to_datetime(new_row.index)
-
-        # =========================
-        # GABUNG
-        # =========================
-        hist = pd.concat([hist, new_row])
-
-        # =========================
-        # SORT
-        # =========================
-        hist = hist.sort_index()
-
-        # =========================
-        # DEBUG
-        # =========================
-
-        combined[ticker] = hist
-
-    return combined
-
-
-# =========================
-# PREPARE
-# =========================
-def prepare_data(df):
-
-    # =========================
-    # SORT
-    # =========================
-    df = df.sort_index()
-
-    # =========================
-    # HAPUS CANDLE LIBUR
-    # =========================
-    df = df.dropna(
-        subset=["Open", "High", "Low", "Close", "Volume"]
-    )
-    # HAPUS CANDLE LIBUR / FAKE YAHOO
-    df = df[df["Volume"] > 0]
-    # =========================
-    # INDICATOR
-    # =========================
-    df["SMA5"] = df["Close"].rolling(5).mean()
-
-    df["VOLMA20"] = df["Volume"].rolling(20).mean()
-
-    df["VOLMA5"] = df["Volume"].rolling(5).mean()
-
-    df["Value"] = df["Close"] * df["Volume"]
-
-    df["AvgValue20"] = (
-        df["Value"].rolling(20).mean()
-    )
-
-    df["ValueRatio"] = (
-        df["Value"] / df["AvgValue20"]
-    )
-
-    typical = (
-        df["High"] +
-        df["Low"] +
-        df["Close"]
-    ) / 3
-
-    df["VWAP"] = (
-        (typical * df["Volume"]).cumsum()
-        /
-        df["Volume"].cumsum()
-    )
-
-    # =========================
-    # DROP INDIKATOR
-    # =========================
-    df = df.dropna(
-        subset=[
-            "SMA5",
-            "VOLMA20",
-            "VOLMA5",
-            "AvgValue20",
-            "VWAP"
+def merge_duplicates(cand: pd.DataFrame) -> pd.DataFrame:
+    """Satu baris per saham. Baris yang dipakai = paket dengan peringkat tertinggi
+    (cand sudah terurut: sampel cukup dulu, lalu winrate, lalu jumlah sinyal).
+    Paket lain yang juga meloloskan saham itu ditulis di kolom 'Paket lain'."""
+    if cand.empty or cand["Ticker"].is_unique:
+        return cand.assign(**{"Jml paket": 1, "Paket lain": ""}) if not cand.empty else cand
+    rows = []
+    for _, g in cand.groupby("Ticker", sort=False):  # urutan kemunculan pertama = peringkat terbaik
+        best = g.iloc[0].copy()
+        others = [
+            f"{r['Screener']} ({'-' if pd.isna(r['Winrate (%)']) else format(r['Winrate (%)'], 'g') + '%'}, {int(r['Sinyal lalu'])}x)"
+            for _, r in g.iloc[1:].iterrows()
         ]
-    )
+        best["Jml paket"] = len(g)
+        best["Paket lain"] = " · ".join(others)
+        rows.append(best)
+    out = pd.DataFrame(rows).reset_index(drop=True)
+    out["Rank"] = range(1, len(out) + 1)
+    cols = list(out.columns)
+    cols.insert(cols.index("Screener") + 1, cols.pop(cols.index("Jml paket")))
+    return out[cols]
 
-    return df
 
-# =========================
-# ARA
-# =========================
-def get_ara_limit(price):
+@st.cache_resource(show_spinner="Membaca data tersimpan...")
+def cached_prices(mtime: float, tickers_key: tuple):
+    return dm.load_prices(list(tickers_key))
 
-    if price < 200:
-        return 0.35
-    elif price <= 5000:
-        return 0.25
+
+# ------------------------------------------------------------------ sidebar
+def _num(v, nd=1, suffix=""):
+    return "-" if v is None or pd.isna(v) else f"{float(v):.{nd}f}{suffix}"
+
+
+def build_ai_summary(view: pd.DataFrame, *, date, status: str, lookback: int, fees: tuple,
+                     max_pick: int, th: dict) -> str:
+    """Teks siap tempel untuk AI: tugas, konteks strategi, daftar periksa, dan seluruh kandidat."""
+    bf_, sf_, slip_ = fees
+    day_col = next((c for c in view.columns if c.startswith("Winrate ") and c.endswith(" (%)")
+                    and c not in ("Winrate (%)", "Winrate abaikan SL (%)")), None)
+    hari = day_col[len("Winrate "):-len(" (%)")] if day_col else None
+
+    combos = {(r.get("TP (%)"), r.get("SL (%)"), r.get("Hari")) for _, r in view.iterrows()}
+    same = len(combos) == 1
+    if same:
+        tp_, sl_, hd_ = next(iter(combos))
+        tp_text = f"TP {tp_:g}% | {'SL ' + format(sl_, 'g') + '%' if sl_ else 'tanpa SL'} | maksimal menahan D+{int(hd_)}."
     else:
-        return 0.20
+        tp_text = "TP/SL/hari menahan berbeda per paket; tertera pada tiap emiten."
+
+    lines = []
+    for i, (_, r) in enumerate(view.iterrows(), 1):
+        parts = [f"{i}. {r['Ticker']}", f"paket: {r['Screener']}" + (f" ({int(r['Jml paket'])} paket)" if "Jml paket" in view.columns and pd.notna(r.get("Jml paket")) else ""),
+                 f"harga {_num(r['Harga'], 0)}", f"naik {_num(r['Naik (%)'], 2, '%')}",
+                 f"nilai Rp{_num(r['Nilai (Rp M)'], 1)} miliar",
+                 f"winrate {_num(r['Winrate (%)'], 1, '%')} dari {int(r['Sinyal lalu'])} sinyal",
+                 f"expectancy {_num(r['Expectancy (%)'], 2, '%')}"]
+        if day_col and pd.notna(r.get(day_col)) and int(r.get(f"Sinyal {hari}", 0) or 0) > 0:
+            parts.append(f"{hari}: winrate {_num(r[day_col], 1, '%')} dari {int(r[f'Sinyal {hari}'])} sinyal")
+        elif day_col:
+            parts.append(f"{hari}: belum ada riwayat")
+        if r.get("Warning"):
+            parts.append("⚠️ ekor atas panjang")
+        if pd.notna(r.get("Jarak ke garis (%)")):
+            parts.append(f"jarak ke garis {_num(r['Jarak ke garis (%)'], 2, '%')}")
+        if r.get("Bonus"):
+            parts.append(f"bonus: {r['Bonus']}")
+        if r.get("Paket lain"):
+            parts.append(f"paket lain: {r['Paket lain']}")
+        if r.get("Catatan"):
+            parts.append(f"catatan: {r['Catatan']}")
+        if not same:
+            parts.append(f"TP {r['TP (%)']:g}% SL {r['SL (%)']:g}% D+{int(r['Hari'])}")
+        lines.append(" | ".join(parts))
+
+    day_rule = (f"6. Jika Winrate {hari} (dengan minimal 5 sinyal) lebih rendah dari Winrate keseluruhan lebih dari "
+                f"{th['day_gap']} poin → beri peringatan.") if hari else "6. (tidak ada data per hari)"
+    return f"""Kamu jadi pemeriksa kedua untuk screener saham IDX. Hasil ini HANYA referensi; keputusan akhir ada di saya.
+
+TUGAS
+Dari daftar kandidat di bawah, pilih MAKSIMAL {max_pick} emiten yang paling layak dipertimbangkan.
+- Boleh kurang dari {max_pick}. Boleh KOSONG bila tidak ada yang memenuhi daftar periksa — jangan dipaksa.
+- Jangan menebak arah harga. Jangan mengarang berita, aksi korporasi, atau data yang tidak ada di bawah; bila data kurang, katakan.
+- Gunakan hanya angka di tabel. Bila menghitung sesuatu, tunjukkan hitungannya.
+
+FORMAT JAWABAN
+1) Layak dipertimbangkan (maks {max_pick}): per emiten → alasan (kutip angka), risiko utama, dan yang harus saya cek manual (chart TF15/support, bid-offer pre-closing, berita).
+2) Ditolak: satu baris alasan per emiten.
+3) Catatan: keganjilan/kontradiksi pada data dan hal yang perlu saya cek ulang.
+
+KONTEKS
+- Tanggal sinyal: {date} ({status}).
+- Gaya saya: beli di pre-closing, jual keesokan hari (atau sesuai batas hari menahan); CL manual bila bertahan di bawah support TF15 menjelang penutupan.
+- Backtest: {lookback} hari ke belakang, hanya dari riwayat sinyal saham itu sendiri pada paket yang sama. Entry di close hari sinyal. Menang = High menyentuh TP dalam batas hari menahan; tanpa SL, yang tidak kena TP keluar di close hari terakhir. Expectancy = rata-rata hasil bersih per trade setelah fee (beli {bf_:g}%, jual+pajak {sf_:g}%, slippage entry {slip_:g}%).
+- {tp_text}
+- Cara baca: winrate tinggi dengan expectancy ≈ 0 berarti sesekali kalah besar; sampel kecil tidak bisa dipercaya; ⚠️ = ekor atas candle panjang (rawan jual).
+
+DAFTAR PERIKSA (urut dari yang terpenting)
+1. Sinyal lalu ≥ {th['min_n']}.
+2. Expectancy > {th['min_exp']:g}%.
+3. Nilai transaksi ≥ Rp{th['min_value']:g} miliar.
+4. Naik pada hari sinyal ≤ {th['big_move']:g}% (lebih dari itu rawan pembalikan → beri peringatan).
+5. Tanda ⚠️ = nilai negatif. Jumlah paket yang meloloskan lebih banyak = nilai positif.
+{day_rule}
+
+KANDIDAT ({len(view)} emiten)
+""" + "\n".join(lines) + "\n"
 
 
-# =========================
-# SIGNAL
-# =========================
-def is_signal(df, i):
-
-    today = df.iloc[i]
-    prev = df.iloc[i-1]
-    open = today["Open"]
-    close = today["Close"]
-    volume = today["Volume"]
-
-    prev_close = prev["Close"]
-    prev_volume = prev["Volume"]
-
-    sma5 = today["SMA5"]
-    value = today["Value"]
-    avg_value = today["AvgValue20"]
-    value_ratio = today["ValueRatio"]
-    avg_volume = today["VOLMA20"]
-
-    change_pct = (close - prev_close) / prev_close
-    ara = get_ara_limit(prev_close)
-
-    if close > 6500 or close < 50:
-        return False
-
-    if ara == 0.25 and change_pct >= 0.24:
-        return False
-    if ara == 0.35 and change_pct >= 0.33:
-        return False
-
-    if not (avg_value > 10_000_000_000 and avg_volume > 1_000_000):
-        return False
-
-    if not (
-        open < close and
-        today["Volume"] > today["VOLMA20"] and
-        today["Close"] > today["VWAP"] and
-        today["Low"] > prev["Low"] and
-        today["High"] > prev["High"] and
-        volume > prev_volume and
-        prev_close < close and
-        close > sma5 and
-        value > 10_000_000_000
-        #value_ratio > 2
-    ):
-        return False
-
-    return True
+def arrange_columns(df: pd.DataFrame) -> pd.DataFrame:
+    """Urutan tabel hasil: yang menentukan keputusan di depan, detail teknis di belakang."""
+    front = ["Rank", "Kirim", "Screener", "Jml paket", "Ticker", "Harga", "Naik (%)", "Warning",
+             "Winrate (%)", "Sinyal lalu", "Expectancy (%)"]
+    back = ["Nilai (Rp M)", "TP (%)", "SL (%)", "Hari"]
+    front = [c for c in front if c in df.columns]
+    back = [c for c in back if c in df.columns]
+    fixed = set(front) | set(back)
+    # winrate/sinyal khusus hari ini & winrate abaikan SL: tepat setelah Expectancy
+    dyn = [c for c in df.columns if c.startswith(("Winrate ", "Sinyal ")) and c not in fixed]
+    tail = [c for c in ("Jarak ke garis (%)", "Catatan", "Bonus", "Paket lain") if c in df.columns]
+    used = fixed | set(dyn) | set(tail)
+    other = [c for c in df.columns if c not in used]
+    return df[front + dyn + tail + other + back]
 
 
-# =========================
-# SCORE
-# =========================
-def calculate_score(df):
-
-    today = df.iloc[-1]
-    prev = df.iloc[-2]
-
-    open_ = today["Open"]
-    high = today["High"]
-    low = today["Low"]
-    close = today["Close"]
-
-    score = 0
-    warning = ""
-
-    if prev["Close"] < prev["SMA5"]: score += 125
-    #if today["Volume"] > today["VOLMA20"]: score += 125
-    if today["Volume"] > today["VOLMA5"]: score += 125
-    #if today["Low"] > prev["Low"]: score += 125
-   # if today["High"] > prev["High"]: score += 125
-    if (open_ - low) > (high - close): score += 125
-    #if today["Close"] > today["VWAP"]: score += 125
-    if prev["Close"] < prev["VWAP"]: score += 125
-
-    body = abs(close - open_)
-    upper_wick = high - max(close, open_)
-
-    if body > 0 and upper_wick > body * 1.5:
-        score -= 100
-        warning = "⚠️"
-
-    return score, warning
+def cache_age():
+    """(waktu unduh terakhir WIB, umur dalam menit) dari file cache; (None, None) bila belum ada."""
+    mt = dm.cache_mtime()
+    if not mt:
+        return None, None
+    t = dt.datetime.fromtimestamp(mt, WIB)
+    return t, (dt.datetime.now(WIB) - t).total_seconds() / 60
 
 
-# =========================
-# BACKTEST + EV
-# =========================
-def backtest_ev(df):
-
-    returns = []
-
-    for i in range(20, len(df)-1):
-
-        if not is_signal(df, i):
-            continue
-
-        today = df.iloc[i]
-        next_day = df.iloc[i+1]
-
-        close_today = today["Close"]
-        high_next = next_day["High"]
-
-        ret = (high_next - close_today) / close_today
-
-        returns.append(ret)
-
-    if len(returns) == 0:
-        return 0, 0
-
-    winrate = sum(1 for r in returns if r >= 0.015) / len(returns)
-    ev = sum(returns) / len(returns)
-
-    return round(winrate * 100, 2), round(ev * 100, 2)
+def do_update() -> str:
+    bar = st.progress(0.0, text="Memulai...")
+    info = dm.update_prices(dm.load_tickers(), progress=lambda f, t: bar.progress(min(f, 1.0), text=t))
+    bar.empty()
+    st.cache_resource.clear()
+    msg = f"Data diperbarui: {info['tickers_in_cache']} saham di cache, {info['no_data']} kode tanpa data Yahoo."
+    if info["failed_chunks"]:
+        msg += f" ⚠️ {info['failed_chunks']} batch gagal diunduh (rate limit?) — coba perbarui lagi."
+    return msg
 
 
-# =========================
-# SCREENER
-# =========================
-def run_screener(data):
+def check_yahoo_lag(symbol: str = "BBCA.JK"):
+    """Jam candle 1 menit terakhir yang diberikan Yahoo untuk satu saham likuid. (ts WIB, error)"""
+    try:
+        import yfinance as yf
 
-    results = []
+        h = yf.Ticker(symbol).history(period="1d", interval="1m")
+        if h is None or h.empty:
+            return None, "Yahoo tidak mengembalikan data 1 menit (bursa tutup / data kosong)."
+        ts = pd.Timestamp(h.index[-1])
+        ts = ts.tz_localize(WIB) if ts.tzinfo is None else ts.tz_convert(WIB)
+        return ts.to_pydatetime(), None
+    except Exception as e:  # noqa: BLE001
+        return None, f"Gagal mengecek: {e}"
 
-    for ticker, df in data.items():
 
-        df = prepare_data(df)
+sb = st.sidebar
+sb.header("Pengaturan")
+if msg := st.session_state.pop("update_msg", None):
+    st.success(msg)
 
-        if len(df) < 30:
-            continue
+tickers = dm.load_tickers()
+with sb.expander(f"Daftar saham ({len(tickers)})"):
+    txt = st.text_area("Tempel daftar kode (boleh dengan koma/kutip)", value=", ".join(t[:-3] for t in tickers), height=150)
+    if st.button("Simpan daftar"):
+        tickers = dm.save_tickers(txt)
+        st.success(f"{len(tickers)} saham disimpan. Klik 'Perbarui data' untuk mengunduh saham baru.")
 
-        if not is_signal(df, len(df)-1):
-            continue
+if sb.button("🔄 Perbarui data Yahoo"):
+    st.success(do_update())
 
-        score, warning = calculate_score(df)
-        score_pct = (score / MAX_SCORE) * 100
-
-        winrate, ev = backtest_ev(df)
-
-        probability = (score_pct * 0.3) + (winrate * 0.7)
-
-        latest = df.sort_index().tail(1)
-       
-        results.append({
-            "Ticker": ticker,
-            "Price": float(latest["Close"].values[0]),
-            "SMA5": round(float(latest["SMA5"].values[0]), 2),
-            "Warning": warning,
-            "Score (%)": round(score_pct,2),
-            "Winrate (%)": winrate,
-            "Probability (%)": round(probability,2),
-            "EV (%)": ev
-        })
-
-    df = pd.DataFrame(results)
-
-    if not df.empty:
-        df = df.sort_values(by="Probability (%)", ascending=False)
-        df.insert(0,"Rank",range(1,len(df)+1))
-
-    return df
-    
-
-# =========================
-# UI
-# =========================
-st.set_page_config(page_title="Screener Saham", layout="wide")
-st.title("Screener Saham Indonesia")
-
-uploaded_file = st.file_uploader("Upload CSV Hari Ini", type=["csv"])
-
-if st.button("▶️ Run Screener"):
-
-    if uploaded_file is None:
-        st.error("Upload CSV dulu")
-        st.stop()
-
-    with st.spinner("Processing..."):
-
-        df_today = load_csv_today(uploaded_file)
-        tickers = df_today["Ticker"].unique().tolist()
-
-        data = get_data(tickers)
-        data = merge_today(data, df_today)
-        st.session_state["data"] = data
-        df = run_screener(data)
-
-    if df.empty:
-        st.warning("Tidak ada saham")
+if sb.button("🕒 Cek jam data Yahoo"):
+    ts, err = check_yahoo_lag()
+    if err:
+        sb.warning(err)
     else:
-        st.session_state["df"] = df
-        st.success(f"{len(df)} saham ditemukan")
+        lag = (dt.datetime.now(WIB) - ts).total_seconds() / 60
+        sb.info(f"Candle 1 menit terakhir (BBCA): {ts:%H:%M} WIB • sekarang {dt.datetime.now(WIB):%H:%M} WIB "
+                f"→ tertinggal ± {lag:.0f} menit.")
 
-# =========================
-# DISPLAY + CHECKLIST
-# =========================
-if "df" in st.session_state:
+# --- pilihan paket
+st.session_state.setdefault("tp", 1.5)
+st.session_state.setdefault("sl", 0.0)
+st.session_state.setdefault("hold", 1)
 
-    df_display = st.session_state["df"].copy()
-    df_display["Kirim"] = False
 
-    edited_df = st.data_editor(
-        df_display,
-        use_container_width=True,
-        hide_index=True
+def _on_pick():
+    pr = PRESET_BY_NAME.get(st.session_state["pick"])
+    st.session_state["tp"] = float(pr.tp_pct) if pr else 1.5
+    st.session_state["sl"] = float(pr.sl_pct) if pr else 0.0
+    st.session_state["hold"] = int(pr.hold_days) if pr else 1
+
+
+sb.subheader("Paket screener")
+sel = sb.selectbox("Pilih paket", [ALL] + [p.name for p in PRESETS] + [MANUAL], key="pick", on_change=_on_pick)
+
+preset = PRESET_BY_NAME.get(sel)
+values: dict = {}
+crit = dict(DEFAULT_CRITERIA)
+
+if sel == ALL:
+    sb.caption("Menjalankan semua paket sekaligus, masing-masing dengan TP/SL/hari menahan bawaannya.")
+    with sb.expander("TP/SL tiap paket"):
+        st.table(pd.DataFrame(
+            [{"Paket": p.name, "TP (%)": p.tp_pct, "SL (%)": p.sl_pct or "-", "Hari": p.hold_days} for p in PRESETS]
+        ).set_index("Paket"))
+elif preset is not None:
+    with sb.expander("Parameter paket (opsional diubah)", expanded=False):
+        for k, prm in preset.params.items():
+            values[k] = st.number_input(prm.label, value=float(prm.default), step=float(prm.step),
+                                        format=prm.fmt, key=f"{preset.name}|{k}")
+    sb.subheader("Target")
+    sb.number_input("TP (%)", 0.1, 100.0, step=0.1, key="tp")
+    sb.number_input("SL (%) — 0 = tanpa SL", 0.0, 50.0, step=0.5, key="sl")
+    sb.number_input("Maksimal hari menahan (D+N)", 1, 30, key="hold")
+else:  # manual
+    c = crit
+    sb.subheader("Kriteria manual")
+    c["min_price"] = sb.number_input("Harga minimum", 0, 100000, DEFAULT_CRITERIA["min_price"], step=10)
+    c["max_price"] = sb.number_input("Harga maksimum", 0, 100000, DEFAULT_CRITERIA["max_price"], step=100)
+    c["ara_buffer_pct"] = sb.number_input("Buang jika naik ≥ ARA − (%)", 0.0, 20.0, DEFAULT_CRITERIA["ara_buffer_pct"], step=0.5)
+    c["min_avg_value"] = sb.number_input("Rata-rata nilai transaksi 20 hari min (Rp miliar)", 0.0, 10000.0, 10.0, step=1.0) * 1e9
+    c["min_value_today"] = sb.number_input("Nilai transaksi hari ini min (Rp miliar)", 0.0, 10000.0, 10.0, step=1.0) * 1e9
+    c["min_avg_volume"] = sb.number_input("Rata-rata volume 20 hari min (lembar)", 0, 10**10, DEFAULT_CRITERIA["min_avg_volume"], step=100_000)
+    c["sma_period"] = sb.number_input("Periode SMA", 2, 200, DEFAULT_CRITERIA["sma_period"])
+    c["need_bullish_candle"] = sb.checkbox("Candle hijau (open < close)", True)
+    c["need_volume_up"] = sb.checkbox("Volume > volume kemarin", True)
+    c["need_price_up"] = sb.checkbox("Close > close kemarin", True)
+    c["need_above_sma"] = sb.checkbox("Close > SMA", True)
+    sb.subheader("Target")
+    sb.number_input("TP (%)", 0.1, 100.0, step=0.1, key="tp")
+    sb.number_input("SL (%) — 0 = tanpa SL", 0.0, 50.0, step=0.5, key="sl")
+    sb.number_input("Maksimal hari menahan (D+N)", 1, 30, key="hold")
+
+sb.subheader("Backtest")
+lookback = sb.number_input("Periode backtest (hari kalender)", 60, 1825, 730, step=30)
+with sb.expander("Biaya"):
+    bf = st.number_input("Fee beli (%)", 0.0, 2.0, 0.15, step=0.01)
+    sf = st.number_input("Fee jual + pajak (%)", 0.0, 2.0, 0.25, step=0.01)
+    slip = st.number_input("Slippage entry (%)", 0.0, 3.0, 0.0, step=0.05)
+
+
+def bt_params(tp, sl, hold) -> BacktestParams:
+    return BacktestParams(tp_pct=tp, sl_pct=sl, hold_days=int(hold), buy_fee_pct=bf, sell_fee_pct=sf, slippage_pct=slip)
+
+
+# --------------------------------------------------------------------- data
+prices = cached_prices(dm.cache_mtime(), tuple(tickers))
+if not prices:
+    st.info("Belum ada data. Klik **Perbarui data Yahoo** di sidebar (pertama kali butuh beberapa menit).")
+    st.stop()
+
+now = dt.datetime.now(WIB)
+today = pd.Timestamp(now.date())
+use_live = True
+if any(df.index[-1] == today for df in prices.values()) and not market_is_final(now):
+    use_live = st.toggle(
+        "Pakai candle hari ini yang masih berjalan (untuk entry pre-closing)",
+        value=True,
+        help="Harga & volume belum final dan data Yahoo bisa tertunda ± 10 menit. "
+        "Matikan untuk memakai hari bursa sebelumnya.",
     )
+    if use_live:
+        st.warning("⏱ Candle hari ini belum final. Sinyal dihitung dari harga sementara — "
+                   "backtest memakai candle final, jadi hasil live bisa sedikit berbeda.")
 
-    st.session_state["edited_df"] = edited_df
+if use_live:
+    prices_view = prices
+    latest = max(df.index[-1] for df in prices.values())
+else:
+    prices_view = {t: df[df.index < today] for t, df in prices.items()}
+    latest = max(df.index[-1] for df in prices_view.values() if not df.empty)
 
-# =========================
-# TELEGRAM
-# =========================
-if "edited_df" in st.session_state:
+chosen = st.date_input("Tanggal screener", value=latest.date(), max_value=latest.date())
+all_dates = sorted({d for df in prices_view.values() for d in df.index[-400:]})
+eff_candidates = [d for d in all_dates if d <= pd.Timestamp(chosen)]
+if not eff_candidates:
+    st.error("Tidak ada data pada atau sebelum tanggal itu.")
+    st.stop()
+effective = eff_candidates[-1]
+if effective.date() != chosen:
+    st.caption(f"{chosen} bukan hari bursa → memakai {effective.date()}.")
+fetched, age = cache_age()
+st.caption(
+    f"Data terakhir di cache: {latest.date()} • {len(prices)} saham • "
+    f"diunduh dari Yahoo pukul {fetched:%H:%M} WIB ({age:.0f} menit lalu). Yahoo sendiri menunda data IDX ± 10 menit."
+)
+live_open = use_live and latest == today and not market_is_final(now)
+if live_open and age > 5:
+    st.info(f"Data diunduh {age:.0f} menit lalu. Klik **Perbarui data lalu jalankan** supaya harga terbaru ikut terhitung.")
 
-    if st.button("📤 Telegram"):
+# --------------------------------------------------------------------- run
+b1, b2, _ = st.columns([1, 1.3, 3])
+run_click = b1.button("▶️ Jalankan Screener", type="primary")
+if b2.button("🔄 Perbarui data lalu jalankan"):
+    st.session_state["update_msg"] = do_update()
+    st.session_state["pending_run"] = True
+    st.rerun()
 
-        selected = st.session_state["edited_df"]
-        selected = selected[selected["Kirim"] == True]
+if run_click or st.session_state.pop("pending_run", False):
+    if sel == ALL:
+        strategies = [strategy_from_preset(p, None, bt_params(p.tp_pct, p.sl_pct, p.hold_days)) for p in PRESETS]
+    elif preset is not None:
+        strategies = [strategy_from_preset(preset, values, bt_params(st.session_state["tp"], st.session_state["sl"], st.session_state["hold"]))]
+    else:
+        cc = dict(crit)
+        strategies = [Strategy("-", lambda d, _c=cc: signal_mask(d, _c),
+                               bt_params(st.session_state["tp"], st.session_state["sl"], st.session_state["hold"]))]
+    with st.spinner("Menghitung sinyal & backtest..."):
+        cand, trades = run(prices_view, effective, strategies, int(lookback))
+    st.session_state["res"] = dict(cand=cand, trades=trades, date=effective.date(), lookback=int(lookback))
 
-        if selected.empty:
-            st.warning("Pilih saham dulu")
+res = st.session_state.get("res")
+if res:
+    cand, trades = res["cand"], res["trades"]
+    st.subheader(f"Hasil screener {res['date']}")
+    if cand.empty:
+        st.warning("Tidak ada saham yang memenuhi kriteria pada tanggal ini.")
+    else:
+        merge = False
+        if cand["Ticker"].duplicated().any():
+            merge = st.checkbox(
+                "Satu baris per saham (tampilkan paket peringkat terbaik; paket lain di kolom 'Paket lain')",
+                value=True,
+            )
+        view = merge_duplicates(cand) if merge else cand
+        if merge:
+            st.success(f"{len(view)} saham lolos ({len(cand)} sinyal dari seluruh paket).")
         else:
-            msg = format_telegram(selected)
-            send_telegram(msg)
-            st.success("Terkirim")
+            st.success(f"{len(view)} sinyal ditemukan.")
+        show = view.copy()
+        show["Kirim"] = False
+        show = arrange_columns(show)
+        edited = st.data_editor(
+            show, hide_index=True,
+            disabled=[x for x in show.columns if x != "Kirim"],
+            column_config={
+                "Harga": st.column_config.NumberColumn(format="%d"),
+                "Bonus": st.column_config.TextColumn("Bonus", width="large"),
+            },
+        )
+        st.caption(
+            f"Winrate = persentase sinyal lampau saham itu (paket yang sama, {res['lookback']} hari ke belakang) "
+            f"yang menyentuh TP dalam batas hari menahan; di bawah {MIN_SAMPLE} sinyal dianggap sampel kecil. "
+            "Tanpa SL, trade yang tidak kena TP dihitung keluar di close hari terakhir (Expectancy sudah termasuk fee). "
+            "CL berdasarkan support TF15 tidak bisa disimulasikan dengan data harian."
+        )
+        if st.button("📤 Kirim ke Telegram"):
+            pick = edited[edited["Kirim"]]
+            if pick.empty:
+                st.warning("Centang minimal 1 saham pada kolom Kirim.")
+            else:
+                ok, err = send_telegram(format_telegram(pick))
+                st.success("Terkirim ke Telegram.") if ok else st.error(f"Gagal kirim: {err}")
+
+        lc1, lc2 = st.columns([1, 3])
+        if lc1.button("💾 Catat sinyal ini ke log"):
+            rows_ = sl.make_rows(cand, res["date"], dt.datetime.now(WIB))
+            sl.save_log(sl.merge_logs(sl.load_log(), rows_))
+            lc2.success(
+                f"{len(rows_)} sinyal dicatat dengan harga saat ini. Catat saat pre-closing agar harga mendekati harga beli sebenarnya."
+            )
+
+        with st.expander("🤖 Ringkasan untuk AI (salin lalu tempel ke chat AI)"):
+            a1, a2, a3, a4, a5 = st.columns(5)
+            max_pick = a1.number_input("Maks emiten dipilih", 1, 10, 4, key="ai_max")
+            th = {
+                "min_n": int(a2.number_input("Sinyal lalu min", 0, 500, 20, key="ai_minn")),
+                "min_exp": a3.number_input("Expectancy min (%)", -5.0, 10.0, 0.3, step=0.1, key="ai_minexp"),
+                "min_value": a4.number_input("Nilai transaksi min (Rp M)", 0.0, 10000.0, 20.0, step=5.0, key="ai_minval"),
+                "big_move": a5.number_input("Naik harian waspada (%)", 1.0, 50.0, 15.0, step=1.0, key="ai_bigmove"),
+                "day_gap": 15,
+            }
+            res_date = pd.Timestamp(res["date"])
+            live_ = res_date == today and not market_is_final(now)
+            status = ("candle hari ini BELUM final, harga sementara; data Yahoo tertunda ± 10 menit"
+                      if live_ else "candle final")
+            text = build_ai_summary(view, date=res["date"], status=status, lookback=res["lookback"],
+                                    fees=(bf, sf, slip), max_pick=int(max_pick), th=th)
+            st.caption("Klik ikon salin di pojok kanan atas kotak, lalu tempel ke chat. "
+                       "Tambahkan screenshot chart/order book 2–3 saham yang lolos bila perlu.")
+            try:
+                st.code(text, language=None, wrap_lines=True)
+            except TypeError:  # Streamlit lama tanpa wrap_lines
+                st.code(text, language=None)
+
+    if not trades.empty:
+        if not cand.empty:
+            with st.expander("📅 Winrate per hari — saham di hasil ini (riwayat saham itu sendiri)"):
+                hari = {0: "Senin", 1: "Selasa", 2: "Rabu", 3: "Kamis", 4: "Jumat"}
+                today_dow = pd.Timestamp(res["date"]).dayofweek
+                pairs = set(zip(cand["Ticker"] + ".JK", cand["Screener"]))
+                tt = trades[[(a_, b_) in pairs for a_, b_ in zip(trades["Ticker"], trades["Screener"])]].copy()
+                tt["dow"] = pd.to_datetime(tt["Date"]).dt.dayofweek
+
+                def cell(sub):
+                    n = len(sub)
+                    if n == 0:
+                        return "-"
+                    return f"{(sub['Outcome'] == 'TP').mean() * 100:.0f}% ({n})" + ("*" if n < 5 else "")
+
+                rows = []
+                for _, r_ in cand.iterrows():
+                    sub = tt[(tt["Ticker"] == r_["Ticker"] + ".JK") & (tt["Screener"] == r_["Screener"])]
+                    row = {"Screener": r_["Screener"], "Ticker": r_["Ticker"]}
+                    for k, nm in hari.items():
+                        row[nm + (" ◀ hari ini" if k == today_dow else "")] = cell(sub[sub["dow"] == k])
+                    row["Semua hari"] = cell(sub)
+                    rows.append(row)
+                st.dataframe(pd.DataFrame(rows), hide_index=True)
+                st.caption(
+                    "Format: winrate (jumlah sinyal). Hari = hari saat sinyal muncul (kamu beli di close); dengan D+1, "
+                    "sinyal Kamis diuji di hari Jumat dan sinyal Jumat diuji di hari Senin. Tanda * = kurang dari 5 sinyal, "
+                    "jangan dipercaya. Riwayat satu saham biasanya hanya puluhan sinyal, jadi per hari tinggal beberapa — "
+                    "pakai sebagai pertimbangan tambahan, bukan penentu."
+                )
+        with st.expander("Daftar transaksi backtest"):
+            st.dataframe(trades)
+            st.download_button("Unduh CSV", trades.to_csv(index=False).encode(), "trades.csv", "text/csv")
+
+
+# ------------------------------------------------------------ catatan sinyal
+with st.expander("📒 Catatan sinyal (forward test) — winrate aktual vs backtest"):
+    up = st.file_uploader("Pulihkan log dari CSV (bila log hilang setelah reboot)", type="csv", key="log_up")
+    if up is not None and st.button("Gabungkan CSV ke log"):
+        sl.save_log(sl.merge_logs(sl.load_log(), pd.read_csv(up)))
+        st.success("Log digabung.")
+    log_ = sl.load_log()
+    if log_.empty:
+        st.info("Belum ada catatan. Setelah screener jalan (idealnya saat pre-closing), klik 'Catat sinyal ini ke log'. "
+                "Hasil nyata dihitung otomatis setelah hari menahan lewat dan data diperbarui.")
+    else:
+        ev_ = sl.evaluate(log_, prices_view)
+        sm_ = sl.summarize_log(ev_)
+        if sm_.empty:
+            st.info(f"{len(log_)} sinyal tercatat, belum ada yang selesai (menunggu hari berikutnya + perbarui data).")
+        else:
+            st.dataframe(sm_, hide_index=True)
+            st.caption("Entry = harga saat dicatat; TP bila High hari-hari berikutnya menyentuh TP, selain itu keluar di close "
+                       "hari terakhir; return belum termasuk fee. Kalau winrate aktual jauh di bawah backtest, "
+                       "kemungkinan harga pre-closing lebih mahal dari harga close atau strategi overfit. "
+                       "Butuh puluhan sinyal per paket sebelum angkanya bisa dipercaya.")
+        st.dataframe(ev_.sort_values("Tanggal", ascending=False), hide_index=True)
+        st.download_button("Unduh log CSV", log_.to_csv(index=False).encode(), "signal_log.csv", "text/csv")
+
+
+# ------------------------------------------------------------ periksa saham
+with st.expander("🔍 Periksa saham — kenapa lolos / tidak lolos"):
+    names = [p.name for p in PRESETS]
+    k1, k2 = st.columns([1, 2])
+    code = k1.text_input("Kode saham", key="dbg_code", placeholder="mis. CSMI").strip().upper()
+    pname = k2.selectbox("Paket", names, index=names.index(sel) if sel in names else 0, key="dbg_preset")
+    if code:
+        tkr = code if code.endswith(".JK") else code + ".JK"
+        raw = prices_view.get(tkr)
+        if raw is None or raw.loc[:effective].empty:
+            st.warning(f"{tkr} tidak ada di data. Pastikan kodenya ada di Daftar saham lalu klik Perbarui data.")
+        else:
+            raw_cut = raw.loc[:effective]
+            act = active_dates(prices_view)
+            d = prepare(align(raw_cut, act[act <= effective]))
+            pr = PRESET_BY_NAME[pname]
+            vals = {**pr.defaults(), **(values if (preset is not None and preset.name == pname) else {})}
+            zero60 = int((raw_cut["Volume"].tail(60) == 0).sum())
+            st.caption(
+                f"Data mentah Yahoo: {len(raw_cut)} baris, terakhir {raw_cut.index[-1].date()}. "
+                f"Setelah disamakan dengan hari bursa: {len(d)} baris. "
+                f"Hari volume 0 di 60 baris terakhir (data Yahoo): {zero60}."
+            )
+            if d.index[-1] != effective:
+                st.warning(f"Tidak ada candle {effective.date()} untuk saham ini (suspend/libur) — tidak bisa jadi kandidat.")
+            conds = pr.conditions(d, vals)
+            tbl = pd.DataFrame(
+                [{"Syarat": lbl, "Hasil": "✅" if bool(s_.iloc[-1]) else "❌"} for lbl, s_ in conds]
+            )
+            lolos = bool(tbl["Hasil"].eq("✅").all()) and d["Volume"].iloc[-1] > 0
+            (st.success if lolos else st.error)(
+                f"{code} {'LOLOS' if lolos else 'TIDAK lolos'} paket {pname} pada {d.index[-1].date()}"
+                + ("" if d["Volume"].iloc[-1] > 0 else " (volume hari ini 0)")
+            )
+            st.dataframe(tbl, hide_index=True)
+            show_cols = d[["Open", "High", "Low", "Close", "Volume"]].copy()
+            for n_ in (5, 20, 50, 200):
+                show_cols[f"SMA{n_}"] = d["Close"].rolling(n_).mean().round(1)
+            st.caption("15 hari terakhir + rata-rata bergerak. Bandingkan SMA50/SMA200 dengan chart sekuritasmu.")
+            st.dataframe(show_cols.tail(15).iloc[::-1])

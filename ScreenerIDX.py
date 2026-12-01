@@ -497,6 +497,27 @@ if res:
                     "jangan dipercaya. Riwayat satu saham biasanya hanya puluhan sinyal, jadi per hari tinggal beberapa — "
                     "pakai sebagai pertimbangan tambahan, bukan penentu."
                 )
+        if not cand.empty and "MaxHigh" in trades.columns:
+            with st.expander("📈 Sebaran High maksimum — seberapa tinggi biasanya naik (saham di hasil ini)"):
+                lv = [1.0, 1.5, 2.0, 3.0, 5.0]
+                pairs2 = set(zip(cand["Ticker"] + ".JK", cand["Screener"]))
+                t2 = trades[[(a_, b_) in pairs2 for a_, b_ in zip(trades["Ticker"], trades["Screener"])]]
+                rows2 = []
+                for _, r_ in cand.iterrows():
+                    sub = t2[(t2["Ticker"] == r_["Ticker"] + ".JK") & (t2["Screener"] == r_["Screener"])]["MaxHigh"].dropna()
+                    row = {"Screener": r_["Screener"], "Ticker": r_["Ticker"], "Sinyal lalu": len(sub)}
+                    for x in lv:
+                        row[f"High ≥ {x:g}% (%)"] = round((sub >= x).mean() * 100) if len(sub) else None
+                    row["Median High maks (%)"] = round(float(sub.median()), 2) if len(sub) else None
+                    row["Catatan"] = "" if len(sub) >= MIN_SAMPLE else "sampel kecil"
+                    rows2.append(row)
+                st.dataframe(pd.DataFrame(rows2), hide_index=True)
+                st.caption(
+                    "Persentase sinyal lampau saham itu (paket yang sama) yang High-nya mencapai level tersebut dari harga "
+                    "entry, selama batas hari menahan. Ini batas atas teoretis: tidak ada yang bisa menjual tepat di "
+                    "puncak, jadi jangan pakai sebagai perkiraan untung. Gunanya untuk melihat apakah TP bisa dinaikkan "
+                    "(mis. kalau ≥1,5% sering tapi ≥3% jarang, target 3% akan sering gagal)."
+                )
         with st.expander("Daftar transaksi backtest"):
             st.dataframe(trades)
             st.download_button("Unduh CSV", trades.to_csv(index=False).encode(), "trades.csv", "text/csv")

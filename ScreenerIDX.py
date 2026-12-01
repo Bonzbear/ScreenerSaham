@@ -109,7 +109,7 @@ def _num(v, nd=1, suffix=""):
 
 
 def build_ai_summary(view: pd.DataFrame, *, date, status: str, lookback: int, fees: tuple,
-                     max_pick: int, th: dict) -> str:
+                     max_pick: int, th: dict, high_stats: dict | None = None) -> str:
     """Teks siap tempel untuk AI: tugas, konteks strategi, daftar periksa, dan seluruh kandidat."""
     bf_, sf_, slip_ = fees
     day_col = next((c for c in view.columns if c.startswith("Winrate ") and c.endswith(" (%)")
@@ -135,6 +135,9 @@ def build_ai_summary(view: pd.DataFrame, *, date, status: str, lookback: int, fe
             parts.append(f"{hari}: winrate {_num(r[day_col], 1, '%')} dari {int(r[f'Sinyal {hari}'])} sinyal")
         elif day_col:
             parts.append(f"{hari}: belum ada riwayat")
+        hs = (high_stats or {}).get((r["Ticker"], r["Screener"]))
+        if hs and hs["n"] > 0:
+            parts.append(f"High maks: ≥2% {hs['p2']:.0f}%, ≥3% {hs['p3']:.0f}%, median {hs['med']:.1f}%")
         if r.get("Warning"):
             parts.append("⚠️ ekor atas panjang")
         if pd.notna(r.get("Jarak ke garis (%)")):
@@ -173,6 +176,7 @@ KONTEKS
 - Backtest: {lookback} hari ke belakang, hanya dari riwayat sinyal saham itu sendiri pada paket yang sama. Entry di close hari sinyal. Menang = High menyentuh TP dalam batas hari menahan; tanpa SL, yang tidak kena TP keluar di close hari terakhir. Expectancy = rata-rata hasil bersih per trade setelah fee (beli {bf_:g}%, jual+pajak {sf_:g}%, slippage entry {slip_:g}%).
 - {tp_text}
 - Cara baca: winrate tinggi dengan expectancy ≈ 0 berarti sesekali kalah besar; sampel kecil tidak bisa dipercaya; ⚠️ = ekor atas candle panjang (rawan jual).
+- TP adalah target MINIMAL; saya sering menjual lebih tinggi bila momentum lanjut. "High maks" = persentase sinyal lampau yang High-nya mencapai level itu dari harga entry selama batas hari menahan (batas atas teoretis, tidak ada yang bisa jual tepat di puncak; expectancy tetap dihitung dengan keluar di TP).
 
 DAFTAR PERIKSA (urut dari yang terpenting)
 1. Sinyal lalu ≥ {th['min_n']}.
@@ -458,8 +462,15 @@ if res:
             live_ = res_date == today and not market_is_final(now)
             status = ("candle hari ini BELUM final, harga sementara; data Yahoo tertunda ± 10 menit"
                       if live_ else "candle final")
+            hstats = {}
+            if "MaxHigh" in trades.columns and not trades.empty:
+                for (tk_, sc_), g_ in trades.groupby(["Ticker", "Screener"]):
+                    mh = g_["MaxHigh"].dropna()
+                    if len(mh):
+                        hstats[(tk_.replace(".JK", ""), sc_)] = dict(
+                            n=len(mh), p2=(mh >= 2).mean() * 100, p3=(mh >= 3).mean() * 100, med=float(mh.median()))
             text = build_ai_summary(view, date=res["date"], status=status, lookback=res["lookback"],
-                                    fees=(bf, sf, slip), max_pick=int(max_pick), th=th)
+                                    fees=(bf, sf, slip), max_pick=int(max_pick), th=th, high_stats=hstats)
             st.caption("Klik ikon salin di pojok kanan atas kotak, lalu tempel ke chat. "
                        "Tambahkan screenshot chart/order book 2–3 saham yang lolos bila perlu.")
             try:

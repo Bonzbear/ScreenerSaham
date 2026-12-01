@@ -108,6 +108,18 @@ def _num(v, nd=1, suffix=""):
     return "-" if v is None or pd.isna(v) else f"{float(v):.{nd}f}{suffix}"
 
 
+TP_GRID = [1.0, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0]
+
+
+def tp_suggestion(levels: dict, reach_min: float) -> str:
+    """TP tertinggi pada grid yang masih disentuh High pada >= reach_min% sinyal lampau (hanya dari data saham itu)."""
+    ok = [x for x in TP_GRID if levels.get(x, 0) >= reach_min]
+    if not ok:
+        return f"di bawah {TP_GRID[0]:g}% (tidak ada level yang disentuh ≥{reach_min:g}% sinyal)"
+    x = max(ok)
+    return f"{x:g}% (disentuh {levels[x]:.0f}% sinyal lampau)"
+
+
 def build_ai_summary(view: pd.DataFrame, *, date, status: str, lookback: int, fees: tuple,
                      max_pick: int, th: dict, high_stats: dict | None = None) -> str:
     """Teks siap tempel untuk AI: tugas, konteks strategi, daftar periksa, dan seluruh kandidat."""
@@ -135,9 +147,14 @@ def build_ai_summary(view: pd.DataFrame, *, date, status: str, lookback: int, fe
             parts.append(f"{hari}: winrate {_num(r[day_col], 1, '%')} dari {int(r[f'Sinyal {hari}'])} sinyal")
         elif day_col:
             parts.append(f"{hari}: belum ada riwayat")
+        if "Rata-rata kalah (%)" in view.columns and pd.notna(r.get("Rata-rata kalah (%)")):
+            parts.append(f"rata-rata kalah {_num(r['Rata-rata kalah (%)'], 2, '%')}")
         hs = (high_stats or {}).get((r["Ticker"], r["Screener"]))
         if hs and hs["n"] > 0:
             parts.append(f"High maks: ≥2% {hs['p2']:.0f}%, ≥3% {hs['p3']:.0f}%, median {hs['med']:.1f}%")
+            if hs["n"] >= MIN_SAMPLE:
+                lvl = tp_suggestion(hs["levels"], th.get("reach", 60))
+                parts.append(f"TP referensi dari data: {lvl}")
         if r.get("Warning"):
             parts.append("⚠️ ekor atas panjang")
         if pd.notna(r.get("Jarak ke garis (%)")):
@@ -154,9 +171,32 @@ def build_ai_summary(view: pd.DataFrame, *, date, status: str, lookback: int, fe
 
     day_rule = (f"6. Jika Winrate {hari} (dengan minimal 5 sinyal) lebih rendah dari Winrate keseluruhan lebih dari "
                 f"{th['day_gap']} poin → beri peringatan.") if hari else "6. (tidak ada data per hari)"
-    big_rule = (f"4. Naik pada hari sinyal ≤ {th['big_move']:g}% (lebih dari itu rawan pembalikan → beri peringatan)."
+    big_rule = (f"4. Khusus paket naik (Magic, BB Reversal): naik pada hari sinyal ≤ {th['big_move']:g}% (lebih dari itu rawan pembalikan → beri peringatan). "
+                "Paket Pullback dikecualikan: harga turun/koreksi hari itu adalah bagian dari setup, BUKAN alasan menolak."
                 if th["big_move"] > 0 else
-                "4. Kenaikan harian yang tinggi BUKAN nilai negatif (strategi ini sengaja mengejar momentum); nilai dari winrate dan expectancy.")
+                "4. Besar-kecilnya kenaikan atau penurunan harian BUKAN alasan menolak dengan sendirinya: paket Pullback memang "
+                "turun/koreksi hari itu (Naik (%) negatif itu normal), paket Magic memang naik tinggi. Nilai dari winrate, expectancy, dan sebarannya.")
+    tipe = {
+        "Pullback MA50": "koreksi ke MA50 setelah naik tinggi; harga hari ini biasanya turun/mendekati garis",
+        "Pullback MA200": "koreksi ke MA200 setelah naik tinggi; harga hari ini biasanya turun/mendekati garis",
+        "Pullback BB Mid": "koreksi ke garis tengah Bollinger setelah naik tinggi; harga hari ini biasanya turun/mendekati garis",
+        "BB Reversal": "pantulan setelah menembus BB bawah; harga hari ini naik",
+        "Magic V1.1": "momentum lanjutan; harga hari ini naik",
+        "Magic V1.2": "pantulan setelah lonjakan 2 hari lalu (reversal); harga bisa turun",
+        "Magic V2.1": "momentum lanjutan dengan High naik ≥10% dari kemarin",
+        "Magic V2.2": "momentum lanjutan dengan close naik ≥20% dari kemarin (risiko tinggi, potensi tinggi)",
+    }
+    present = []
+    for nm in sorted(set(view["Screener"].astype(str))):
+        base = nm.replace(" (diubah)", "")
+        for k, v in tipe.items():
+            if base.startswith(k) or (k == "Magic V1.1" and base.startswith("Magic V1.1")):
+                present.append(f"  • {base}: {v}.")
+                break
+        else:
+            if base == "-":
+                present.append("  • -: kriteria manual dari saya.")
+    tipe_text = ("- Jenis paket yang muncul (jangan menilai semua paket dengan standar yang sama):\n" + "\n".join(present)) if present else ""
     return f"""Kamu jadi pemeriksa kedua untuk screener saham IDX. Hasil ini HANYA referensi; keputusan akhir ada di saya.
 
 TUGAS
@@ -166,17 +206,20 @@ Dari daftar kandidat di bawah, pilih MAKSIMAL {max_pick} emiten yang paling laya
 - Gunakan hanya angka di tabel. Bila menghitung sesuatu, tunjukkan hitungannya.
 
 FORMAT JAWABAN
-1) Layak dipertimbangkan (maks {max_pick}): per emiten → alasan (kutip angka), risiko utama, dan yang harus saya cek manual (chart TF15/support, bid-offer pre-closing, berita).
+1) Layak dipertimbangkan (maks {max_pick}): per emiten → alasan (kutip angka), risiko utama, usulan TP (boleh memakai "TP referensi dari data"; bila menyebut angka lain harus berasal dari angka High maks di tabel dan tunjukkan hitungannya; jangan menebak di atas data), dan yang harus saya cek manual (chart TF15/support, bid-offer pre-closing, berita).
 2) Ditolak: satu baris alasan per emiten.
 3) Catatan: keganjilan/kontradiksi pada data dan hal yang perlu saya cek ulang.
 
 KONTEKS
 - Tanggal sinyal: {date} ({status}).
+{tipe_text}
 - Gaya saya: beli di pre-closing, jual keesokan hari (atau sesuai batas hari menahan); CL manual bila bertahan di bawah support TF15 menjelang penutupan.
 - Backtest: {lookback} hari ke belakang, hanya dari riwayat sinyal saham itu sendiri pada paket yang sama. Entry di close hari sinyal. Menang = High menyentuh TP dalam batas hari menahan; tanpa SL, yang tidak kena TP keluar di close hari terakhir. Expectancy = rata-rata hasil bersih per trade setelah fee (beli {bf_:g}%, jual+pajak {sf_:g}%, slippage entry {slip_:g}%).
 - {tp_text}
 - Cara baca: winrate tinggi dengan expectancy ≈ 0 berarti sesekali kalah besar; sampel kecil tidak bisa dipercaya; ⚠️ = ekor atas candle panjang (rawan jual).
 - TP adalah target MINIMAL; saya sering menjual lebih tinggi bila momentum lanjut. "High maks" = persentase sinyal lampau yang High-nya mencapai level itu dari harga entry selama batas hari menahan (batas atas teoretis, tidak ada yang bisa jual tepat di puncak; expectancy tetap dihitung dengan keluar di TP).
+- "rata-rata kalah" = rata-rata hasil bersih trade yang tidak untung (tanpa CL, keluar di close hari terakhir). Expectancy minus dengan rata-rata kalah dalam = risiko sekali kalah menghapus banyak kemenangan kecil; saya CL manual, jadi kekalahan asli bisa lebih kecil dari angka ini, tetapi tetap anggap sebagai sinyal risiko, bukan penentu.
+- "TP referensi dari data" = TP tertinggi yang masih disentuh High pada ≥{th.get('reach', 60):g}% sinyal lampau saham itu. Ini hasil hitungan dari data lampau yang sama (in-sample, cenderung terlalu optimistis), bukan ramalan.
 
 DAFTAR PERIKSA (urut dari yang terpenting)
 1. Sinyal lalu ≥ {th['min_n']}.
@@ -193,7 +236,7 @@ KANDIDAT ({len(view)} emiten)
 def arrange_columns(df: pd.DataFrame) -> pd.DataFrame:
     """Urutan tabel hasil: yang menentukan keputusan di depan, detail teknis di belakang."""
     front = ["Rank", "Kirim", "Screener", "Jml paket", "Ticker", "Harga", "Naik (%)", "Warning",
-             "Winrate (%)", "Sinyal lalu", "Expectancy (%)"]
+             "Winrate (%)", "Sinyal lalu", "Expectancy (%)", "Rata-rata kalah (%)"]
     back = ["Nilai (Rp M)", "TP (%)", "SL (%)", "Hari"]
     front = [c for c in front if c in df.columns]
     back = [c for c in back if c in df.columns]
@@ -449,13 +492,14 @@ if res:
             )
 
         with st.expander("🤖 Ringkasan untuk AI (salin lalu tempel ke chat AI)"):
-            a1, a2, a3, a4, a5 = st.columns(5)
+            a1, a2, a3, a4, a5, a6 = st.columns(6)
             max_pick = a1.number_input("Maks emiten dipilih", 1, 10, 4, key="ai_max")
             th = {
                 "min_n": int(a2.number_input("Sinyal lalu min", 0, 500, 20, key="ai_minn")),
                 "min_exp": a3.number_input("Expectancy min (%)", -5.0, 10.0, 0.3, step=0.1, key="ai_minexp"),
                 "min_value": a4.number_input("Nilai transaksi min (Rp M)", 0.0, 10000.0, 20.0, step=5.0, key="ai_minval"),
                 "big_move": a5.number_input("Naik harian waspada (%) — 0 = nonaktif", 0.0, 50.0, 0.0, step=1.0, key="ai_bigmove"),
+                "reach": a6.number_input("Peluang sentuh TP min (%)", 30.0, 95.0, 60.0, step=5.0, key="ai_reach"),
                 "day_gap": 15,
             }
             res_date = pd.Timestamp(res["date"])
@@ -468,7 +512,8 @@ if res:
                     mh = g_["MaxHigh"].dropna()
                     if len(mh):
                         hstats[(tk_.replace(".JK", ""), sc_)] = dict(
-                            n=len(mh), p2=(mh >= 2).mean() * 100, p3=(mh >= 3).mean() * 100, med=float(mh.median()))
+                            n=len(mh), p2=(mh >= 2).mean() * 100, p3=(mh >= 3).mean() * 100, med=float(mh.median()),
+                            levels={x: (mh >= x).mean() * 100 for x in TP_GRID})
             text = build_ai_summary(view, date=res["date"], status=status, lookback=res["lookback"],
                                     fees=(bf, sf, slip), max_pick=int(max_pick), th=th, high_stats=hstats)
             st.caption("Klik ikon salin di pojok kanan atas kotak, lalu tempel ke chat. "

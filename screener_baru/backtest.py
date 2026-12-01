@@ -16,7 +16,7 @@ from dataclasses import dataclass
 import numpy as np
 import pandas as pd
 
-TRADE_COLS = ["Ticker", "Date", "Entry", "Exit", "Outcome", "TPTouched", "GrossRet", "NetRet"]
+TRADE_COLS = ["Ticker", "Date", "Entry", "Exit", "Outcome", "TPTouched", "MaxHigh", "GrossRet", "NetRet"]
 
 
 @dataclass
@@ -52,11 +52,13 @@ def simulate(d: pd.DataFrame, sig_pos: np.ndarray, p: BacktestParams) -> pd.Data
     outcome = np.full(m, "", dtype=object)
     alive = np.ones(m, bool)
     touched = np.zeros(m, bool)  # TP tersentuh High di hari mana pun (mengabaikan SL)
+    max_high = np.full(m, -np.inf)  # High tertinggi selama jendela menahan (tidak terpotong oleh TP/SL)
 
     for k in range(1, N + 1):
         j = pos + k
         o, h, l = O[j], H[j], L[j]
         touched |= h >= tp
+        max_high = np.maximum(max_high, h)
 
         gap_sl = alive & (o <= sl)
         gap_tp = alive & ~gap_sl & (o >= tp)
@@ -86,6 +88,7 @@ def simulate(d: pd.DataFrame, sig_pos: np.ndarray, p: BacktestParams) -> pd.Data
             "Exit": exit_price,
             "Outcome": outcome,
             "TPTouched": touched,
+            "MaxHigh": (max_high / entry - 1) * 100,
             "GrossRet": gross,
             "NetRet": net,
         }

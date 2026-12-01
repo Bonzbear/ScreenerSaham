@@ -151,6 +151,9 @@ def build_ai_summary(view: pd.DataFrame, *, date, status: str, lookback: int, fe
 
     day_rule = (f"6. Jika Winrate {hari} (dengan minimal 5 sinyal) lebih rendah dari Winrate keseluruhan lebih dari "
                 f"{th['day_gap']} poin → beri peringatan.") if hari else "6. (tidak ada data per hari)"
+    big_rule = (f"4. Naik pada hari sinyal ≤ {th['big_move']:g}% (lebih dari itu rawan pembalikan → beri peringatan)."
+                if th["big_move"] > 0 else
+                "4. Kenaikan harian yang tinggi BUKAN nilai negatif (strategi ini sengaja mengejar momentum); nilai dari winrate dan expectancy.")
     return f"""Kamu jadi pemeriksa kedua untuk screener saham IDX. Hasil ini HANYA referensi; keputusan akhir ada di saya.
 
 TUGAS
@@ -175,7 +178,7 @@ DAFTAR PERIKSA (urut dari yang terpenting)
 1. Sinyal lalu ≥ {th['min_n']}.
 2. Expectancy > {th['min_exp']:g}%.
 3. Nilai transaksi ≥ Rp{th['min_value']:g} miliar.
-4. Naik pada hari sinyal ≤ {th['big_move']:g}% (lebih dari itu rawan pembalikan → beri peringatan).
+{big_rule}
 5. Tanda ⚠️ = nilai negatif. Jumlah paket yang meloloskan lebih banyak = nilai positif.
 {day_rule}
 
@@ -448,7 +451,7 @@ if res:
                 "min_n": int(a2.number_input("Sinyal lalu min", 0, 500, 20, key="ai_minn")),
                 "min_exp": a3.number_input("Expectancy min (%)", -5.0, 10.0, 0.3, step=0.1, key="ai_minexp"),
                 "min_value": a4.number_input("Nilai transaksi min (Rp M)", 0.0, 10000.0, 20.0, step=5.0, key="ai_minval"),
-                "big_move": a5.number_input("Naik harian waspada (%)", 1.0, 50.0, 15.0, step=1.0, key="ai_bigmove"),
+                "big_move": a5.number_input("Naik harian waspada (%) — 0 = nonaktif", 0.0, 50.0, 0.0, step=1.0, key="ai_bigmove"),
                 "day_gap": 15,
             }
             res_date = pd.Timestamp(res["date"])

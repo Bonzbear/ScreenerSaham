@@ -1,1 +1,76 @@
+name: Perbarui data harga
 
+# Jadwal dalam UTC (WIB = UTC+7), hanya Senin-Jumat:
+#   15:00, 15:15, 15:30, 15:45 WIB -> 08:00, 08:15, 08:30, 08:45 UTC
+#   16:00 WIB -> 09:00 UTC      17:00 WIB -> 10:00 UTC
+# GitHub bisa menunda jadwal beberapa menit (kadang lebih) pada jam sibuk; itu normal.
+# TAHAP UJI: jadwal otomatis sengaja dimatikan (diberi tanda #). Workflow hanya jalan bila kamu menekan Run workflow.
+# Setelah semuanya terbukti beres, hapus tanda "# " di 4 baris di bawah ini untuk mengaktifkan jadwal.
+on:
+  # schedule:
+  #   - cron: "0,15,30,45 8 * * 1-5"
+  #   - cron: "0 9 * * 1-5"
+  #   - cron: "0 10 * * 1-5"
+  workflow_dispatch:
+    inputs:
+      full:
+        description: "Unduh ulang 5 tahun dari nol (pertama kali / mengulang)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: update-data
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Pasang paket
+        run: pip install yfinance pandas pyarrow
+
+      - name: Pastikan release data ada
+        run: |
+          gh release view data-latest >/dev/null 2>&1 || \
+          gh release create data-latest --title "Data harga (otomatis)" \
+            --notes "File ini ditimpa otomatis oleh alur kerja Perbarui data harga. Jangan dihapus." --latest=false
+
+      - name: Ambil data sebelumnya
+        if: ${{ inputs.full != true }}
+        run: |
+          mkdir -p screener_baru/cache
+          gh release download data-latest --dir screener_baru/cache \
+            --pattern prices.parquet --pattern no_data.txt --clobber || echo "Belum ada data sebelumnya"
+
+      - name: Perbarui dari Yahoo
+        id: upd
+        continue-on-error: true
+        run: python update_job.py ${{ inputs.full && '--full' || '' }}
+
+      - name: Unggah (menimpa file lama)
+        run: |
+          if [ -f screener_baru/cache/prices.parquet ] && [ -f screener_baru/cache/meta.json ]; then
+            gh release upload data-latest screener_baru/cache/prices.parquet --clobber
+            [ -f screener_baru/cache/no_data.txt ] && gh release upload data-latest screener_baru/cache/no_data.txt --clobber || true
+            gh release upload data-latest screener_baru/cache/meta.json --clobber
+          else
+            echo "Tidak ada data baru untuk diunggah"; exit 1
+          fi
+
+      - name: Tandai gagal bila ada batch Yahoo yang gagal
+        if: ${{ steps.upd.outcome == 'failure' }}
+        run: |
+          echo "Sebagian batch Yahoo gagal (kemungkinan pembatasan). Data yang berhasil tetap diunggah; putaran berikutnya mencoba lagi."
+          exit 1

@@ -9,11 +9,10 @@ import os
 from zoneinfo import ZoneInfo
 
 import pandas as pd
-import requests
 import streamlit as st
 
 from screener_baru import data as dm
-from screener_baru import signal_log as sl
+from screener_baru import remote as rm
 from screener_baru.backtest import BacktestParams
 from screener_baru.engine import MIN_SAMPLE, Strategy, active_dates, align, run, strategy_from_preset
 from screener_baru.presets import PRESET_BY_NAME, PRESETS
@@ -25,6 +24,8 @@ ALL, MANUAL = "Semua paket", "Manual (-)"
 
 st.set_page_config(page_title="Screener Saham (Baru)", layout="wide")
 st.title("Screener Saham Indonesia (Baru)")
+st.caption("Alat bantu analisis berbasis data historis Yahoo Finance. Bukan rekomendasi membeli atau menjual; "
+           "hasil masa lalu tidak menjamin hasil di masa depan. Keputusan dan risikonya sepenuhnya ada pada pengguna.")
 
 
 # ------------------------------------------------------------------ helper
@@ -42,37 +43,14 @@ def get_secret(name: str) -> str:
     return os.environ.get(name, "")
 
 
-def send_telegram(msg: str) -> tuple[bool, str]:
-    token, chat = get_secret("TELEGRAM_TOKEN"), get_secret("TELEGRAM_CHAT_ID")
-    if not token or not chat:
-        return False, "TELEGRAM_TOKEN / TELEGRAM_CHAT_ID belum diisi (Settings -> Secrets)."
-    try:
-        r = requests.post(
-            f"https://api.telegram.org/bot{token}/sendMessage",
-            data={"chat_id": chat, "text": msg, "parse_mode": "HTML"},
-            timeout=15,
-        )
-        return (r.ok, "" if r.ok else r.text[:200])
-    except Exception as e:  # noqa: BLE001
-        return False, str(e)
+REMOTE_REPO = get_secret("DATA_REPO")      # "pemilik/repo" tempat alur kerja menyimpan data; kosong = mode unduh sendiri dari Yahoo
+REMOTE_TOKEN = get_secret("DATA_TOKEN")    # hanya perlu bila repo privat
+REMOTE = bool(REMOTE_REPO)
 
 
-def format_telegram(df: pd.DataFrame) -> str:
-    now = dt.datetime.now(WIB).strftime("%Y-%m-%d %H:%M")
-    if df.empty:
-        return "Tidak ada sinyal hari ini"
-    msg = f"<b>🚨 SIGNAL TRADE 🚨</b>\n{now}\n━━━━━━━━━━━━━━\n"
-    for n, (_, r) in enumerate(df.head(10).iterrows(), 1):
-        w = f" {r['Warning']}" if r.get("Warning") else ""
-        scr = f" — {r['Screener']}" if r.get("Screener") not in (None, "-") else ""
-        msg += f"<b>{n}. {r['Ticker']}{w}</b>{scr} (TP {r['TP (%)']:g}%)\n"
-    msg += (
-        "\n<b>⚠️ Menandakan saham dengan risiko tinggi / volatilitas tinggi</b>\n"
-        "\n<b>📌 Entry</b>\nPre-closing (bid 3-5 tick di atas IEP)\n"
-        "\n<b>🛑 Risiko</b>\nCL jika bertahan di bawah support TF15 hingga penutupan\n"
-        "\n<b>ℹ️ Disclaimer</b>\nBukan rekomendasi investasi. Lakukan analisa mandiri.\n"
-    )
-    return msg
+@st.cache_data(ttl=60, show_spinner="Memeriksa data terbaru di GitHub...")
+def remote_sync(repo: str, token: str) -> dict:
+    return rm.sync(repo, token)
 
 
 def merge_duplicates(cand: pd.DataFrame) -> pd.DataFrame:
@@ -236,7 +214,7 @@ KANDIDAT ({len(view)} emiten)
 
 def arrange_columns(df: pd.DataFrame) -> pd.DataFrame:
     """Urutan tabel hasil: yang menentukan keputusan di depan, detail teknis di belakang."""
-    front = ["Rank", "Kirim", "Screener", "Jml paket", "Ticker", "Harga", "Naik (%)", "Warning",
+    front = ["Rank", "Screener", "Jml paket", "Ticker", "Harga", "Naik (%)", "Warning",
              "Winrate (%)", "Sinyal lalu", "Expectancy (%)", "Rata-rata kalah (%)"]
     back = ["Nilai (Rp M)", "TP (%)", "SL (%)", "Hari"]
     front = [c for c in front if c in df.columns]
@@ -255,6 +233,8 @@ def cache_age():
     mt = dm.cache_mtime()
     if not mt:
         return None, None
+    if REMOTE and RSYNC and RSYNC.get("meta"):
+        mt = RSYNC["meta"].get("updated_epoch", mt)  # jam unduhan Yahoo oleh alur kerja, bukan jam salin ke server
     t = dt.datetime.fromtimestamp(mt, WIB)
     return t, (dt.datetime.now(WIB) - t).total_seconds() / 60
 
@@ -290,24 +270,30 @@ sb.header("Pengaturan")
 if msg := st.session_state.pop("update_msg", None):
     st.success(msg)
 
+RSYNC = remote_sync(REMOTE_REPO, REMOTE_TOKEN) if REMOTE else None
+
 tickers = dm.load_tickers()
-with sb.expander(f"Daftar saham ({len(tickers)})"):
-    txt = st.text_area("Tempel daftar kode (boleh dengan koma/kutip)", value=", ".join(t[:-3] for t in tickers), height=150)
-    if st.button("Simpan daftar"):
-        tickers = dm.save_tickers(txt)
-        st.success(f"{len(tickers)} saham disimpan. Klik 'Perbarui data' untuk mengunduh saham baru.")
+if REMOTE:
+    sb.caption(f"Daftar saham: {len(tickers)} (diatur lewat tickers.txt di GitHub). Data diperbarui otomatis, "
+               "tidak perlu diunduh manual.")
+else:
+    with sb.expander(f"Daftar saham ({len(tickers)})"):
+        txt = st.text_area("Tempel daftar kode (boleh dengan koma/kutip)", value=", ".join(t[:-3] for t in tickers), height=150)
+        if st.button("Simpan daftar"):
+            tickers = dm.save_tickers(txt)
+            st.success(f"{len(tickers)} saham disimpan. Klik 'Perbarui data' untuk mengunduh saham baru.")
 
-if sb.button("🔄 Perbarui data Yahoo"):
-    st.success(do_update())
+    if sb.button("🔄 Perbarui data Yahoo"):
+        st.success(do_update())
 
-if sb.button("🕒 Cek jam data Yahoo"):
-    ts, err = check_yahoo_lag()
-    if err:
-        sb.warning(err)
-    else:
-        lag = (dt.datetime.now(WIB) - ts).total_seconds() / 60
-        sb.info(f"Candle 1 menit terakhir (BBCA): {ts:%H:%M} WIB • sekarang {dt.datetime.now(WIB):%H:%M} WIB "
-                f"→ tertinggal ± {lag:.0f} menit.")
+    if sb.button("🕒 Cek jam data Yahoo"):
+        ts, err = check_yahoo_lag()
+        if err:
+            sb.warning(err)
+        else:
+            lag = (dt.datetime.now(WIB) - ts).total_seconds() / 60
+            sb.info(f"Candle 1 menit terakhir (BBCA): {ts:%H:%M} WIB • sekarang {dt.datetime.now(WIB):%H:%M} WIB "
+                    f"→ tertinggal ± {lag:.0f} menit.")
 
 # --- pilihan paket
 st.session_state.setdefault("tp", 1.5)
@@ -380,7 +366,12 @@ def bt_params(tp, sl, hold) -> BacktestParams:
 # --------------------------------------------------------------------- data
 prices = cached_prices(dm.cache_mtime(), tuple(tickers))
 if not prices:
-    st.info("Belum ada data. Klik **Perbarui data Yahoo** di sidebar (pertama kali butuh beberapa menit).")
+    if REMOTE:
+        st.error((RSYNC or {}).get("error") or
+                 "Data belum tersedia. Jalankan alur kerja 'Perbarui data harga' di GitHub (Actions) dengan opsi full sekali, "
+                 "dan pastikan DATA_REPO di Secrets benar.")
+    else:
+        st.info("Belum ada data. Klik **Perbarui data Yahoo** di sidebar (pertama kali butuh beberapa menit).")
     st.stop()
 
 now = dt.datetime.now(WIB)
@@ -414,18 +405,40 @@ effective = eff_candidates[-1]
 if effective.date() != chosen:
     st.caption(f"{chosen} bukan hari bursa → memakai {effective.date()}.")
 fetched, age = cache_age()
-st.caption(
-    f"Data terakhir di cache: {latest.date()} • {len(prices)} saham • "
-    f"diunduh dari Yahoo pukul {fetched:%H:%M} WIB ({age:.0f} menit lalu). Yahoo sendiri menunda data IDX ± 10 menit."
-)
+if REMOTE:
+    meta_ = (RSYNC or {}).get("meta") or {}
+    st.caption(
+        f"Data terakhir: {latest.date()} • {len(prices)} saham • diperbarui otomatis pukul {fetched:%H:%M} WIB "
+        f"({age:.0f} menit lalu, {'final' if meta_.get('final') else 'sementara'}). "
+        "Jadwal: 15:00, 15:15, 15:30, 15:45, 16:00, dan 17:00 WIB; Yahoo menunda data IDX ± 10 menit."
+    )
+    if (RSYNC or {}).get("error"):
+        st.warning(f"{RSYNC['error']} Memakai data tersimpan terakhir.")
+    if meta_.get("failed_chunks"):
+        st.warning(f"Pembaruan terakhir sebagian gagal ({meta_['failed_chunks']} batch Yahoo); sebagian saham mungkin belum "
+                   "punya candle terbaru.")
+else:
+    st.caption(
+        f"Data terakhir di cache: {latest.date()} • {len(prices)} saham • "
+        f"diunduh dari Yahoo pukul {fetched:%H:%M} WIB ({age:.0f} menit lalu). Yahoo sendiri menunda data IDX ± 10 menit."
+    )
 live_open = use_live and latest == today and not market_is_final(now)
 if live_open and age > 5:
-    st.info(f"Data diunduh {age:.0f} menit lalu. Klik **Perbarui data lalu jalankan** supaya harga terbaru ikut terhitung.")
+    if REMOTE:
+        st.info(f"Data diperbarui {age:.0f} menit lalu (otomatis tiap 15 menit menjelang penutupan). "
+                "Klik **Muat data terbaru lalu jalankan** untuk memeriksa apakah sudah ada yang baru.")
+    else:
+        st.info(f"Data diunduh {age:.0f} menit lalu. Klik **Perbarui data lalu jalankan** supaya harga terbaru ikut terhitung.")
 
 # --------------------------------------------------------------------- run
 b1, b2, _ = st.columns([1, 1.3, 3])
 run_click = b1.button("▶️ Jalankan Screener", type="primary")
-if b2.button("🔄 Perbarui data lalu jalankan"):
+if REMOTE:
+    if b2.button("🔄 Muat data terbaru lalu jalankan"):
+        remote_sync.clear()  # hanya memeriksa GitHub, tidak menghubungi Yahoo
+        st.session_state["pending_run"] = True
+        st.rerun()
+elif b2.button("🔄 Perbarui data lalu jalankan"):
     st.session_state["update_msg"] = do_update()
     st.session_state["pending_run"] = True
     st.rerun()
@@ -461,12 +474,9 @@ if res:
             st.success(f"{len(view)} saham lolos ({len(cand)} sinyal dari seluruh paket).")
         else:
             st.success(f"{len(view)} sinyal ditemukan.")
-        show = view.copy()
-        show["Kirim"] = False
-        show = arrange_columns(show)
-        edited = st.data_editor(
+        show = arrange_columns(view.copy())
+        st.dataframe(
             show, hide_index=True,
-            disabled=[x for x in show.columns if x != "Kirim"],
             column_config={
                 "Harga": st.column_config.NumberColumn(format="%d"),
                 "Bonus": st.column_config.TextColumn("Bonus", width="large"),
@@ -478,22 +488,6 @@ if res:
             "Tanpa SL, trade yang tidak kena TP dihitung keluar di close hari terakhir (Expectancy sudah termasuk fee dan memakai skenario jual 50:50: separuh di TP, separuh di High − k% / close). "
             "CL berdasarkan support TF15 tidak bisa disimulasikan dengan data harian."
         )
-        if st.button("📤 Kirim ke Telegram"):
-            pick = edited[edited["Kirim"]]
-            if pick.empty:
-                st.warning("Centang minimal 1 saham pada kolom Kirim.")
-            else:
-                ok, err = send_telegram(format_telegram(pick))
-                st.success("Terkirim ke Telegram.") if ok else st.error(f"Gagal kirim: {err}")
-
-        lc1, lc2 = st.columns([1, 3])
-        if lc1.button("💾 Catat sinyal ini ke log"):
-            rows_ = sl.make_rows(cand, res["date"], dt.datetime.now(WIB))
-            sl.save_log(sl.merge_logs(sl.load_log(), rows_))
-            lc2.success(
-                f"{len(rows_)} sinyal dicatat dengan harga saat ini. Catat saat pre-closing agar harga mendekati harga beli sebenarnya."
-            )
-
         with st.expander("🤖 Ringkasan untuk AI (salin lalu tempel ke chat AI)"):
             a1, a2, a3, a4, a5, a6 = st.columns(6)
             max_pick = a1.number_input("Maks emiten dipilih", 1, 10, 4, key="ai_max")
@@ -581,38 +575,6 @@ if res:
         with st.expander("Daftar transaksi backtest"):
             st.dataframe(trades)
             st.download_button("Unduh CSV", trades.to_csv(index=False).encode(), "trades.csv", "text/csv")
-
-
-# ------------------------------------------------------------ catatan sinyal
-with st.expander("📒 Catatan sinyal (forward test) — winrate aktual vs backtest"):
-    up = st.file_uploader("Pulihkan log dari CSV (bila log hilang setelah reboot)", type="csv", key="log_up")
-    if up is not None and st.button("Gabungkan CSV ke log"):
-        sl.save_log(sl.merge_logs(sl.load_log(), pd.read_csv(up)))
-        st.success("Log digabung.")
-    log_ = sl.load_log()
-    if log_.empty:
-        st.info("Belum ada catatan. Setelah screener jalan (idealnya saat pre-closing), klik 'Catat sinyal ini ke log'. "
-                "Hasil nyata dihitung otomatis setelah hari menahan lewat dan data diperbarui.")
-    else:
-        ev_ = sl.evaluate(log_, prices_view)
-        sm_ = sl.summarize_log(ev_)
-        if sm_.empty:
-            st.info(f"{len(log_)} sinyal tercatat, belum ada yang selesai (menunggu hari berikutnya + perbarui data).")
-        else:
-            st.dataframe(sm_, hide_index=True)
-            st.caption("Entry = harga saat dicatat; TP bila High hari-hari berikutnya menyentuh TP, selain itu keluar di close "
-                       "hari terakhir; return belum termasuk fee. Kalau winrate aktual jauh di bawah backtest, "
-                       "kemungkinan harga pre-closing lebih mahal dari harga close atau strategi overfit. "
-                       "Butuh puluhan sinyal per paket sebelum angkanya bisa dipercaya.")
-        st.caption("Isi kolom **Harga jual aktual** (harga saat kamu benar-benar menjual) lalu klik Simpan. Dari situ terlihat "
-                   "rata-rata jualmu berapa poin di bawah High, yaitu nilai k yang sebenarnya untuk skenario 50:50 (bawaan 2).")
-        ev_show = ev_.sort_values("Tanggal", ascending=False).reset_index(drop=True)
-        edited_log = st.data_editor(ev_show, hide_index=True, key="log_editor",
-                                    disabled=[c for c in ev_show.columns if c != "Harga jual aktual"])
-        if st.button("Simpan harga jual"):
-            sl.save_log(sl.update_sell_prices(log_, edited_log[sl.KEY + ["Harga jual aktual"]]))
-            st.success("Tersimpan.")
-        st.download_button("Unduh log CSV", log_.to_csv(index=False).encode(), "signal_log.csv", "text/csv")
 
 
 # ------------------------------------------------------------ periksa saham

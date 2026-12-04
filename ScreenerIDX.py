@@ -214,10 +214,11 @@ KONTEKS
 - Tanggal sinyal: {date} ({status}).
 {tipe_text}
 - Gaya saya: beli di pre-closing, jual keesokan hari (atau sesuai batas hari menahan); CL manual bila bertahan di bawah support TF15 menjelang penutupan.
-- Backtest: {lookback} hari ke belakang, hanya dari riwayat sinyal saham itu sendiri pada paket yang sama. Entry di close hari sinyal. Menang = High menyentuh TP dalam batas hari menahan; tanpa SL, yang tidak kena TP keluar di close hari terakhir. Expectancy = rata-rata hasil bersih per trade setelah fee (beli {bf_:g}%, jual+pajak {sf_:g}%, slippage entry {slip_:g}%).
+- Backtest: {lookback} hari ke belakang, hanya dari riwayat sinyal saham itu sendiri pada paket yang sama. Entry di close hari sinyal. Menang = High menyentuh TP dalam batas hari menahan; tanpa SL, yang tidak kena TP keluar di close hari terakhir. Expectancy = rata-rata hasil bersih per trade setelah fee dengan skenario jual bertahap 50:50 (penjelasan di bawah) (beli {bf_:g}%, jual+pajak {sf_:g}%, slippage entry {slip_:g}%).
 - {tp_text}
 - Cara baca: winrate tinggi dengan expectancy ≈ 0 berarti sesekali kalah besar; sampel kecil tidak bisa dipercaya; ⚠️ = ekor atas candle panjang (rawan jual).
 - TP adalah target MINIMAL; saya sering menjual lebih tinggi bila momentum lanjut. "High maks" = persentase sinyal lampau yang High-nya mencapai level itu dari harga entry selama batas hari menahan (batas atas teoretis, tidak ada yang bisa jual tepat di puncak; expectancy tetap dihitung dengan keluar di TP).
+- Expectancy dihitung dengan skenario saya menjual bertahap: bila TP tersentuh, separuh posisi keluar di TP dan separuh sisanya di yang lebih rendah antara (High maksimum − {th.get('split_k', 2):g}%) dan close hari terakhir, tidak pernah di bawah harga TP; trade yang tidak kena TP keluar di close hari terakhir (tanpa CL). Ini skenario (butuh sisa posisi dijual dengan baik), bukan jaminan; Expectancy inilah penyaring utama saya.
 - "rata-rata kalah" = rata-rata hasil bersih trade yang tidak untung (tanpa CL, keluar di close hari terakhir). Expectancy minus dengan rata-rata kalah dalam = risiko sekali kalah menghapus banyak kemenangan kecil; saya CL manual, jadi kekalahan asli bisa lebih kecil dari angka ini, tetapi tetap anggap sebagai sinyal risiko, bukan penentu.
 - "TP referensi dari data" = TP tertinggi yang masih disentuh High pada ≥{th.get('reach', 60):g}% sinyal lampau saham itu. Ini hasil hitungan dari data lampau yang sama (in-sample, cenderung terlalu optimistis), bukan ramalan.
 
@@ -368,10 +369,12 @@ with sb.expander("Biaya"):
     bf = st.number_input("Fee beli (%)", 0.0, 2.0, 0.15, step=0.01)
     sf = st.number_input("Fee jual + pajak (%)", 0.0, 2.0, 0.25, step=0.01)
     slip = st.number_input("Slippage entry (%)", 0.0, 3.0, 0.0, step=0.05)
+    split_k = st.number_input("Expectancy: separuh sisa dijual di High − k (%)", 0.5, 10.0, 2.0, step=0.5, key="splitk",
+                              help="Dipakai untuk menghitung kolom Expectancy. Separuh posisi keluar di TP, separuh lagi di yang lebih rendah antara High maksimum − k% dan close hari terakhir (tidak pernah di bawah harga TP).")
 
 
 def bt_params(tp, sl, hold) -> BacktestParams:
-    return BacktestParams(tp_pct=tp, sl_pct=sl, hold_days=int(hold), buy_fee_pct=bf, sell_fee_pct=sf, slippage_pct=slip)
+    return BacktestParams(tp_pct=tp, sl_pct=sl, hold_days=int(hold), buy_fee_pct=bf, sell_fee_pct=sf, slippage_pct=slip, split_k_pct=split_k)
 
 
 # --------------------------------------------------------------------- data
@@ -472,7 +475,7 @@ if res:
         st.caption(
             f"Winrate = persentase sinyal lampau saham itu (paket yang sama, {res['lookback']} hari ke belakang) "
             f"yang menyentuh TP dalam batas hari menahan; di bawah {MIN_SAMPLE} sinyal dianggap sampel kecil. "
-            "Tanpa SL, trade yang tidak kena TP dihitung keluar di close hari terakhir (Expectancy sudah termasuk fee). "
+            "Tanpa SL, trade yang tidak kena TP dihitung keluar di close hari terakhir (Expectancy sudah termasuk fee dan memakai skenario jual 50:50: separuh di TP, separuh di High − k% / close). "
             "CL berdasarkan support TF15 tidak bisa disimulasikan dengan data harian."
         )
         if st.button("📤 Kirim ke Telegram"):
@@ -500,6 +503,7 @@ if res:
                 "min_value": a4.number_input("Nilai transaksi min (Rp M)", 0.0, 10000.0, 20.0, step=5.0, key="ai_minval"),
                 "big_move": a5.number_input("Naik harian waspada (%) — 0 = nonaktif", 0.0, 50.0, 0.0, step=1.0, key="ai_bigmove"),
                 "reach": a6.number_input("Peluang sentuh TP min (%)", 30.0, 95.0, 60.0, step=5.0, key="ai_reach"),
+                "split_k": split_k,
                 "day_gap": 15,
             }
             res_date = pd.Timestamp(res["date"])
@@ -600,7 +604,14 @@ with st.expander("📒 Catatan sinyal (forward test) — winrate aktual vs backt
                        "hari terakhir; return belum termasuk fee. Kalau winrate aktual jauh di bawah backtest, "
                        "kemungkinan harga pre-closing lebih mahal dari harga close atau strategi overfit. "
                        "Butuh puluhan sinyal per paket sebelum angkanya bisa dipercaya.")
-        st.dataframe(ev_.sort_values("Tanggal", ascending=False), hide_index=True)
+        st.caption("Isi kolom **Harga jual aktual** (harga saat kamu benar-benar menjual) lalu klik Simpan. Dari situ terlihat "
+                   "rata-rata jualmu berapa poin di bawah High, yaitu nilai k yang sebenarnya untuk skenario 50:50 (bawaan 2).")
+        ev_show = ev_.sort_values("Tanggal", ascending=False).reset_index(drop=True)
+        edited_log = st.data_editor(ev_show, hide_index=True, key="log_editor",
+                                    disabled=[c for c in ev_show.columns if c != "Harga jual aktual"])
+        if st.button("Simpan harga jual"):
+            sl.save_log(sl.update_sell_prices(log_, edited_log[sl.KEY + ["Harga jual aktual"]]))
+            st.success("Tersimpan.")
         st.download_button("Unduh log CSV", log_.to_csv(index=False).encode(), "signal_log.csv", "text/csv")
 
 

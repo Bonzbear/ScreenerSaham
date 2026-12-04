@@ -7,10 +7,10 @@ name: Perbarui data harga
 # TAHAP UJI: jadwal otomatis sengaja dimatikan (diberi tanda #). Workflow hanya jalan bila kamu menekan Run workflow.
 # Setelah semuanya terbukti beres, hapus tanda "# " di 4 baris di bawah ini untuk mengaktifkan jadwal.
 on:
-  # schedule:
-  #   - cron: "0,15,30,45 8 * * 1-5"
-  #   - cron: "0 9 * * 1-5"
-  #   - cron: "0 10 * * 1-5"
+   schedule:
+     - cron: "0,15,30,45 8 * * 1-5"
+     - cron: "0 9 * * 1-5"
+     - cron: "0 10 * * 1-5"
   workflow_dispatch:
     inputs:
       full:

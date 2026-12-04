@@ -4,13 +4,11 @@ name: Perbarui data harga
 #   15:00, 15:15, 15:30, 15:45 WIB -> 08:00, 08:15, 08:30, 08:45 UTC
 #   16:00 WIB -> 09:00 UTC      17:00 WIB -> 10:00 UTC
 # GitHub bisa menunda jadwal beberapa menit (kadang lebih) pada jam sibuk; itu normal.
-# TAHAP UJI: jadwal otomatis sengaja dimatikan (diberi tanda #). Workflow hanya jalan bila kamu menekan Run workflow.
-# Setelah semuanya terbukti beres, hapus tanda "# " di 4 baris di bawah ini untuk mengaktifkan jadwal.
 on:
-   schedule:
-     - cron: "0,15,30,45 8 * * 1-5"
-     - cron: "0 9 * * 1-5"
-     - cron: "0 10 * * 1-5"
+  schedule:
+    - cron: "0,15,30,45 8 * * 1-5"
+    - cron: "0 9 * * 1-5"
+    - cron: "0 10 * * 1-5"
   workflow_dispatch:
     inputs:
       full:

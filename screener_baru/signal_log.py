@@ -18,7 +18,7 @@ from .data import CACHE_DIR
 
 LOG_FILE = CACHE_DIR / "signal_log.csv"
 LOG_COLS = ["Tanggal", "Dicatat", "Screener", "Ticker", "Harga catat", "TP (%)", "Hari",
-            "Winrate backtest (%)", "Sinyal lalu", "Expectancy backtest (%)"]
+            "Winrate backtest (%)", "Sinyal lalu", "Expectancy backtest (%)", "Harga jual aktual"]
 KEY = ["Tanggal", "Screener", "Ticker"]
 
 
@@ -36,7 +36,12 @@ def merge_logs(old: pd.DataFrame, new: pd.DataFrame) -> pd.DataFrame:
     """Gabung; kunci (Tanggal, Screener, Ticker) yang sama -> baris terbaru menimpa."""
     both = pd.concat([old, new], ignore_index=True)
     both["Tanggal"] = pd.to_datetime(both["Tanggal"]).dt.strftime("%Y-%m-%d")
-    both = both.drop_duplicates(KEY, keep="last")
+    # harga jual aktual yang sudah kamu isi tidak boleh hilang saat sinyal dicatat ulang
+    sold = both.dropna(subset=["Harga jual aktual"]).drop_duplicates(KEY, keep="last").set_index(KEY)["Harga jual aktual"]
+    both = both.drop_duplicates(KEY, keep="last").copy()
+    if not sold.empty:
+        keys = pd.MultiIndex.from_frame(both[KEY])
+        both["Harga jual aktual"] = both["Harga jual aktual"].fillna(pd.Series(sold.reindex(keys).to_numpy(), index=both.index))
     return both.sort_values(["Tanggal", "Screener", "Ticker"]).reset_index(drop=True)[LOG_COLS]
 
 
@@ -55,6 +60,7 @@ def make_rows(cand: pd.DataFrame, screen_date, now: dt.datetime) -> pd.DataFrame
         "Winrate backtest (%)": cand["Winrate (%)"].to_numpy(),
         "Sinyal lalu": cand["Sinyal lalu"].to_numpy(),
         "Expectancy backtest (%)": cand["Expectancy (%)"].to_numpy(),
+        "Harga jual aktual": None,
     })[LOG_COLS]
 
 
@@ -63,12 +69,24 @@ def save_log(df: pd.DataFrame, path: Path = LOG_FILE) -> None:
     df.to_csv(path, index=False)
 
 
+def update_sell_prices(log: pd.DataFrame, edited: pd.DataFrame) -> pd.DataFrame:
+    """Terapkan isian 'Harga jual aktual' dari tabel yang diedit ke log (dicocokkan lewat Tanggal, Screener, Ticker)."""
+    out = log.copy()
+    out["Tanggal"] = pd.to_datetime(out["Tanggal"]).dt.strftime("%Y-%m-%d")
+    e = edited.copy()
+    e["Tanggal"] = pd.to_datetime(e["Tanggal"]).dt.strftime("%Y-%m-%d")
+    m = e.set_index(KEY)["Harga jual aktual"]
+    keys = pd.MultiIndex.from_frame(out[KEY])
+    out["Harga jual aktual"] = m.reindex(keys).to_numpy()
+    return out
+
+
 def evaluate(log: pd.DataFrame, prices: dict) -> pd.DataFrame:
     """Cocokkan tiap sinyal dengan data harga. Entry = Harga catat.
     Hasil: TP bila High salah satu dari `Hari` hari bursa berikutnya >= entry*(1+TP);
     jika tidak, keluar di close hari terakhir. Return belum termasuk fee."""
     out = log.copy()
-    res, ret, hi, gap = [], [], [], []
+    res, ret, hi, gap, kk = [], [], [], [], []
     for _, r in out.iterrows():
         df = prices.get(f"{r['Ticker']}.JK")
         d0 = pd.Timestamp(r["Tanggal"])
@@ -87,11 +105,16 @@ def evaluate(log: pd.DataFrame, prices: dict) -> pd.DataFrame:
                     status, rt = "TP", float(r["TP (%)"])
                 else:
                     status, rt = "Tidak TP", (fut["Close"].iloc[-1] / entry - 1) * 100
-        res.append(status); ret.append(rt); hi.append(mx); gap.append(g)
+        sold = r.get("Harga jual aktual")
+        k_real = None
+        if mx is not None and pd.notna(sold) and r["Harga catat"]:
+            k_real = mx - (float(sold) / float(r["Harga catat"]) - 1) * 100  # selisih High maks vs harga jual (poin %)
+        res.append(status); ret.append(rt); hi.append(mx); gap.append(g); kk.append(k_real)
     out["Hasil"] = res
     out["Return (%)"] = ret
     out["High maks (%)"] = hi
     out["Close final vs harga catat (%)"] = gap
+    out["Selisih High vs jual (poin %)"] = kk
     return out
 
 
@@ -111,5 +134,7 @@ def summarize_log(ev: pd.DataFrame) -> pd.DataFrame:
             "Return rata-rata (%)": round(g["Return (%)"].mean(), 2),
             "Close final vs harga catat (%)": round(g["Close final vs harga catat (%)"].mean(), 2)
             if g["Close final vs harga catat (%)"].notna().any() else None,
+            "Jual rata-rata di bawah High (poin %)": round(g["Selisih High vs jual (poin %)"].mean(), 2)
+            if g["Selisih High vs jual (poin %)"].notna().any() else None,
         })
     return pd.DataFrame(rows).sort_values("Selesai", ascending=False).reset_index(drop=True)

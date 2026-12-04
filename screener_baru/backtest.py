@@ -16,7 +16,7 @@ from dataclasses import dataclass
 import numpy as np
 import pandas as pd
 
-TRADE_COLS = ["Ticker", "Date", "Entry", "Exit", "Outcome", "TPTouched", "MaxHigh", "GrossRet", "NetRet"]
+TRADE_COLS = ["Ticker", "Date", "Entry", "Exit", "Outcome", "TPTouched", "MaxHigh", "GrossRet", "NetRet", "NetRetSplit"]
 
 
 @dataclass
@@ -27,6 +27,7 @@ class BacktestParams:
     buy_fee_pct: float = 0.15
     sell_fee_pct: float = 0.25   # termasuk pajak jual; sesuaikan dengan broker kamu
     slippage_pct: float = 0.0    # tambahan biaya entry (mis. bid di atas IEP)
+    split_k_pct: float = 2.0     # skenario 50:50: separuh sisa dijual di (High maks - k%) atau close terakhir, mana lebih rendah
 
 
 def simulate(d: pd.DataFrame, sig_pos: np.ndarray, p: BacktestParams) -> pd.DataFrame:
@@ -80,6 +81,12 @@ def simulate(d: pd.DataFrame, sig_pos: np.ndarray, p: BacktestParams) -> pd.Data
     outcome[alive] = "TIME"
 
     gross = exit_price / entry - 1
+    # Skenario 50:50 (hanya untuk trade yang kena TP): separuh keluar di harga TP/gap (exit_price),
+    # separuh sisanya di min(High maks - k% dari entry, close hari terakhir), tidak pernah di bawah harga paruh pertama.
+    # Trade SL / waktu habis tidak berubah.
+    half_b = np.maximum(exit_price, np.minimum(max_high - entry * p.split_k_pct / 100, C[pos + N]))
+    split_exit = np.where(outcome == "TP", 0.5 * exit_price + 0.5 * half_b, exit_price)
+    net_split = split_exit * (1 - p.sell_fee_pct / 100) / (entry * (1 + p.buy_fee_pct / 100)) - 1
     net = exit_price * (1 - p.sell_fee_pct / 100) / (entry * (1 + p.buy_fee_pct / 100)) - 1
     return pd.DataFrame(
         {
@@ -91,6 +98,7 @@ def simulate(d: pd.DataFrame, sig_pos: np.ndarray, p: BacktestParams) -> pd.Data
             "MaxHigh": (max_high / entry - 1) * 100,
             "GrossRet": gross,
             "NetRet": net,
+            "NetRetSplit": net_split,
         }
     )
 
@@ -114,5 +122,6 @@ def summarize(t: pd.DataFrame) -> dict:
         "avg_win": float(wins.mean() * 100) if len(wins) else 0.0,
         "avg_loss": float(losses.mean() * 100) if len(losses) else 0.0,
         "expectancy": float(net.mean() * 100),
+        "expectancy_split": float(t["NetRetSplit"].astype(float).mean() * 100) if "NetRetSplit" in t else float(net.mean() * 100),
         "profit_factor": float(wins.sum() / loss_sum) if loss_sum > 0 else float("inf"),
     }

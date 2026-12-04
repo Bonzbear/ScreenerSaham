@@ -138,7 +138,8 @@ def run(
         r["Winrate (%)"] = round(s["winrate"], 1) if n else None
         if show_sl:
             r["Winrate abaikan SL (%)"] = round(s["winrate_simple"], 1) if n else None
-        r["Expectancy (%)"] = round(s["expectancy"], 2) if n else None
+        # Expectancy = skenario jual bertahap 50:50 (separuh di TP, separuh di High - k% / close), bersih setelah fee
+        r["Expectancy (%)"] = round(s["expectancy_split"], 2) if n else None
         r["Rata-rata kalah (%)"] = round(s["avg_loss"], 2) if n else None
         sd = stats_dow.get((r["Ticker"], r["Screener"]), {"n": 0})
         r[f"Winrate {hari} (%)"] = round(sd["winrate"], 1) if sd["n"] else None

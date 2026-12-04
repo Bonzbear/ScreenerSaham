@@ -1,14 +1,15 @@
 name: Perbarui data harga
 
-# Jadwal dalam UTC (WIB = UTC+7), hanya Senin-Jumat:
-#   15:00, 15:15, 15:30, 15:45 WIB -> 08:00, 08:15, 08:30, 08:45 UTC
-#   16:00 WIB -> 09:00 UTC      17:00 WIB -> 10:00 UTC
-# GitHub bisa menunda jadwal beberapa menit (kadang lebih) pada jam sibuk; itu normal.
+# Jadwal dalam UTC (WIB = UTC+7), hanya Senin-Jumat.
+# Sengaja memakai menit "tidak bulat" (07, 22, 37, 52) karena GitHub paling sering menunda atau melewatkan
+# jadwal yang tepat di awal jam dan di menit 00/15/30/45 (jam paling padat).
+#   15:07, 15:22, 15:37, 15:52 WIB -> 08:07, 08:22, 08:37, 08:52 UTC
+#   16:07 WIB -> 09:07 UTC      17:07 WIB -> 10:07 UTC
 on:
   schedule:
-    - cron: "0,15,30,45 8 * * 1-5"
-    - cron: "0 9 * * 1-5"
-    - cron: "0 10 * * 1-5"
+    - cron: "3,18,35,43 8 * * 1-5"
+    - cron: "7 9 * * 1-5"
+    - cron: "7 10 * * 1-5"
   workflow_dispatch:
     inputs:
       full:

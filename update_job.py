@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
+import os
 import sys
 from zoneinfo import ZoneInfo
 
@@ -25,7 +26,22 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--full", action="store_true", help="abaikan cache lama, unduh 5 tahun dari nol")
     ap.add_argument("--years", type=int, default=5)
+    ap.add_argument("--skip-if-fresh", type=float, default=0, metavar="MENIT",
+                    help="langsung selesai (tanpa menyentuh Yahoo) bila data sudah diperbarui kurang dari sekian menit lalu")
     args = ap.parse_args(argv)
+
+    if args.skip_if_fresh and not args.full:
+        try:
+            meta0 = json.loads((dm.CACHE_DIR / "meta.json").read_text(encoding="utf-8"))
+            age_min = (dt.datetime.now(WIB).timestamp() - float(meta0["updated_epoch"])) / 60
+        except Exception:  # noqa: BLE001
+            age_min = None
+        if age_min is not None and age_min < args.skip_if_fresh:
+            print(f"Data baru diperbarui {age_min:.1f} menit lalu (< {args.skip_if_fresh:g}); dilewati.")
+            if os.environ.get("GITHUB_OUTPUT"):
+                with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+                    f.write("skipped=true\n")
+            return 0
 
     dm.CACHE_DIR.mkdir(parents=True, exist_ok=True)
     if args.full:

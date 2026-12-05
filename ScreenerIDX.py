@@ -214,7 +214,7 @@ KANDIDAT ({len(view)} emiten)
 
 def arrange_columns(df: pd.DataFrame) -> pd.DataFrame:
     """Urutan tabel hasil: yang menentukan keputusan di depan, detail teknis di belakang."""
-    front = ["Rank", "Screener", "Jml paket", "Ticker", "Harga", "Naik (%)", "Warning",
+    front = ["Rank", "Screener", "Jml paket", "Ticker", "Harga", "High D+1", "High D+1 (%)", "Naik (%)", "Warning",
              "Winrate (%)", "Sinyal lalu", "Expectancy (%)", "Rata-rata kalah (%)"]
     back = ["Nilai (Rp M)", "TP (%)", "SL (%)", "Hari"]
     front = [c for c in front if c in df.columns]
@@ -271,6 +271,18 @@ if msg := st.session_state.pop("update_msg", None):
     st.success(msg)
 
 RSYNC = remote_sync(REMOTE_REPO, REMOTE_TOKEN) if REMOTE else None
+
+# Pembaruan atas permintaan: aplikasi meminta GitHub Actions menjalankan pembaru bila data cukup tua dan jamnya diizinkan.
+# Butuh token GH_DISPATCH_TOKEN (izin Actions: Read and write pada repo data). Tanpa token, fitur ini mati.
+UPD = None
+if REMOTE:
+    _win = rm.parse_window(get_secret("DATA_WINDOW") or "15:00-17:15")
+    _days = tuple(int(x) for x in (get_secret("DATA_DAYS") or "0,1,2,3,4").split(",") if x.strip().isdigit())
+    UPD = rm.request_update(
+        REMOTE_REPO, get_secret("GH_DISPATCH_TOKEN"), (RSYNC or {}).get("meta"),
+        min_age_min=float(get_secret("DATA_MIN_AGE") or 15), window=_win, days=_days,
+        workflow=get_secret("DATA_WORKFLOW") or "update-data.yml", ref=get_secret("DATA_REF") or "main",
+    )
 
 tickers = dm.load_tickers()
 if REMOTE:
@@ -414,6 +426,14 @@ if REMOTE:
     )
     if (RSYNC or {}).get("error"):
         st.warning(f"{RSYNC['error']} Memakai data tersimpan terakhir.")
+    if UPD and UPD["status"] == "requested":
+        st.info(f"Data berumur {UPD['age_min']:.0f} menit, jadi pembaruan otomatis baru saja diminta ke GitHub. "
+                "Butuh sekitar 1-2 menit; setelah itu klik **Muat data terbaru lalu jalankan**.")
+    elif UPD and UPD["status"] in ("in_progress", "error_backoff"):
+        st.info("Pembaruan data sedang berjalan (sudah diminta beberapa saat lalu). "
+                "Tunggu sekitar 1-2 menit lalu klik **Muat data terbaru lalu jalankan**.")
+    elif UPD and UPD["status"] == "error":
+        st.warning(f"Gagal meminta pembaruan ke GitHub: {UPD['error']}")
     if meta_.get("failed_chunks"):
         st.warning(f"Pembaruan terakhir sebagian gagal ({meta_['failed_chunks']} batch Yahoo); sebagian saham mungkin belum "
                    "punya candle terbaru.")
@@ -474,7 +494,10 @@ if res:
             st.success(f"{len(view)} saham lolos ({len(cand)} sinyal dari seluruh paket).")
         else:
             st.success(f"{len(view)} sinyal ditemukan.")
-        show = arrange_columns(view.copy())
+        show = view.copy()
+        if "High D+1" in show.columns and show["High D+1"].isna().all():
+            show = show.drop(columns=["High D+1", "High D+1 (%)"])  # tanggal terakhir: belum ada hari berikutnya
+        show = arrange_columns(show)
         st.dataframe(
             show, hide_index=True,
             column_config={
@@ -488,6 +511,10 @@ if res:
             "Tanpa SL, trade yang tidak kena TP dihitung keluar di close hari terakhir (Expectancy sudah termasuk fee dan memakai skenario jual 50:50: separuh di TP, separuh di High − k% / close). "
             "CL berdasarkan support TF15 tidak bisa disimulasikan dengan data harian."
         )
+        if "High D+1" in show.columns:
+            st.caption("High D+1 = High hari bursa berikutnya setelah tanggal screener (dan % terhadap Harga), hanya untuk "
+                       "mengecek hasil; tidak dipakai di sinyal, backtest, atau ringkasan AI. Jika hari itu adalah hari ini dan "
+                       "pasar masih buka, nilainya belum final.")
         with st.expander("🤖 Ringkasan untuk AI (salin lalu tempel ke chat AI)"):
             a1, a2, a3, a4, a5, a6 = st.columns(6)
             max_pick = a1.number_input("Maks emiten dipilih", 1, 10, 4, key="ai_max")

@@ -7,7 +7,6 @@ name: Perbarui data harga
 #   16:07 WIB -> 09:07 UTC      17:07 WIB -> 10:07 UTC
 on:
   schedule:
-    - cron: "*/20 * * * *"
     - cron: "3,18,35,43 8 * * 1-5"
     - cron: "7 9 * * 1-5"
     - cron: "7 10 * * 1-5"

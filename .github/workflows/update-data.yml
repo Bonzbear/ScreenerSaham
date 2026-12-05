@@ -7,13 +7,17 @@ name: Perbarui data harga
 #   16:07 WIB -> 09:07 UTC      17:07 WIB -> 10:07 UTC
 on:
   schedule:
-    - cron: "3,18,35,43 8 * * 1-5"
+    - cron: "7,22,37,52 8 * * 1-5"
     - cron: "7 9 * * 1-5"
     - cron: "7 10 * * 1-5"
   workflow_dispatch:
     inputs:
       full:
         description: "Unduh ulang 5 tahun dari nol (pertama kali / mengulang)"
+        type: boolean
+        default: false
+      skip_if_fresh:
+        description: "Dipakai aplikasi: lewati bila data baru diperbarui < 10 menit lalu"
         type: boolean
         default: false
 
@@ -51,14 +55,15 @@ jobs:
         run: |
           mkdir -p screener_baru/cache
           gh release download data-latest --dir screener_baru/cache \
-            --pattern prices.parquet --pattern no_data.txt --clobber || echo "Belum ada data sebelumnya"
+            --pattern prices.parquet --pattern no_data.txt --pattern meta.json --clobber || echo "Belum ada data sebelumnya"
 
       - name: Perbarui dari Yahoo
         id: upd
         continue-on-error: true
-        run: python update_job.py ${{ inputs.full && '--full' || '' }}
+        run: python update_job.py ${{ inputs.full && '--full' || '' }} ${{ inputs.skip_if_fresh && '--skip-if-fresh 10' || '' }}
 
       - name: Unggah (menimpa file lama)
+        if: ${{ steps.upd.outputs.skipped != 'true' }}
         run: |
           if [ -f screener_baru/cache/prices.parquet ] && [ -f screener_baru/cache/meta.json ]; then
             gh release upload data-latest screener_baru/cache/prices.parquet --clobber

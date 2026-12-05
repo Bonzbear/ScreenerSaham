@@ -72,6 +72,37 @@ def test_simulate_matches_naive():
     print("OK simulate == naive")
 
 
+def test_skenario_separuh_separuh():
+    n_tp = 0
+    for seed in range(5):
+        d = prepare(make_prices(seed))
+        H, C = d["High"].to_numpy(float), d["Close"].to_numpy(float)
+        pos = np.arange(25, len(d) - 6, 2)
+        for p in [BacktestParams(tp_pct=1.5, hold_days=2, split_k_pct=2.0),
+                  BacktestParams(tp_pct=1.0, sl_pct=1.0, hold_days=3, split_k_pct=1.0, slippage_pct=0.2),
+                  BacktestParams(tp_pct=0.5, hold_days=5, split_k_pct=3.0)]:
+            t = simulate(d, pos, p)
+            N = p.hold_days
+            for (_, r), i in zip(t.iterrows(), pos):
+                entry = r.Entry
+                if r.Outcome == "TP":
+                    n_tp += 1
+                    mh = H[i + 1:i + N + 1].max()
+                    b = max(r.Exit, min(mh - entry * p.split_k_pct / 100, C[i + N]))
+                    ex = 0.5 * r.Exit + 0.5 * b
+                    assert b >= r.Exit - 1e-12
+                else:
+                    ex = r.Exit
+                net = ex * (1 - p.sell_fee_pct / 100) / (entry * (1 + p.buy_fee_pct / 100)) - 1
+                assert abs(r.NetRetSplit - net) < 1e-12
+                if r.Outcome != "TP":
+                    assert abs(r.NetRetSplit - r.NetRet) < 1e-12
+                else:
+                    assert r.NetRetSplit >= r.NetRet - 1e-12
+    assert n_tp > 50, n_tp
+    print("OK skenario 50:50 cocok hitungan manual (", n_tp, "trade TP )")
+
+
 def test_same_day_tp_sl_is_loss():
     idx = pd.bdate_range("2024-01-01", periods=40)
     df = pd.DataFrame({"Open": 100.0, "High": 100.0, "Low": 100.0, "Close": 100.0, "Volume": 1e7}, index=idx)
@@ -385,6 +416,33 @@ def test_winrate_hari_sama_per_saham():
     print("OK winrate per hari (per saham) cocok dengan hitungan manual")
 
 
+def test_high_d1():
+    """High D+1 = High hari bursa berikutnya (volume>0); kosong di tanggal terakhir; tidak mengubah sinyal/backtest."""
+    prices = {f"T{i}.JK": make_prices(i, n=400) for i in range(25)}
+    from screener_baru.presets import PRESETS
+    strats = [strategy_from_preset(p_, None, BacktestParams()) for p_ in PRESETS]
+    dates = sorted(set().union(*[set(df.index) for df in prices.values()]))
+    d_mid, d_last = dates[-30], dates[-1]
+    c_mid, t_mid = run(prices, d_mid, strats, 365)
+    c_last, t_last = run(prices, d_last, strats, 365)
+    assert not c_mid.empty
+    for _, r in c_mid.iterrows():
+        raw = prices[r["Ticker"] + ".JK"]
+        nxt = raw[(raw.index > d_mid) & (raw["Volume"] > 0)]
+        assert abs(r["High D+1"] - float(nxt["High"].iloc[0])) < 1e-9
+        assert abs(r["High D+1 (%)"] - round((nxt["High"].iloc[0] / r["Harga"] - 1) * 100, 2)) < 1e-9
+    if not c_last.empty:
+        assert c_last["High D+1"].isna().all() and c_last["High D+1 (%)"].isna().all()
+    # tidak mengintip: kolom lain & backtest sama persis dengan tanpa kolom ini (data setelah tanggal dipotong)
+    cut = {k: v.loc[:d_mid] for k, v in prices.items()}
+    c_cut, t_cut = run(cut, d_mid, strats, 365)
+    cols = [c for c in c_mid.columns if not c.startswith("High D+1")]
+    pd.testing.assert_frame_equal(c_mid[cols].reset_index(drop=True), c_cut[cols].reset_index(drop=True))
+    assert c_cut["High D+1"].isna().all()
+    pd.testing.assert_frame_equal(t_mid.reset_index(drop=True), t_cut.reset_index(drop=True))
+    print("OK High D+1: sesuai hari berikutnya, kosong di tanggal terakhir, tidak mengubah sinyal/backtest")
+
+
 def test_signal_log():
     import datetime as dt, tempfile, os
     from screener_baru import signal_log as sl
@@ -416,11 +474,22 @@ def test_signal_log():
         assert len(sl.load_log(f)) == 2
     sm = sl.summarize_log(ev)
     assert sm["Selesai"].iloc[0] == 2 and sm["Winrate aktual (%)"].iloc[0] == 50.0
-    print("OK catatan sinyal: evaluasi, gabung, simpan, ringkasan")
+    # harga jual aktual: tidak hilang saat dicatat ulang, dan menghasilkan selisih terhadap High maks
+    filled = sl.update_sell_prices(m, m.assign(**{"Harga jual aktual": [101.0, 99.0]}))
+    assert list(filled["Harga jual aktual"]) == [101.0, 99.0]
+    re_logged = sl.merge_logs(filled, sl.make_rows(cand, idx[0], dt.datetime(2025, 3, 3, 15, 0)))
+    assert sorted(re_logged["Harga jual aktual"].dropna().tolist()) == [99.0, 101.0], re_logged["Harga jual aktual"].tolist()
+    ev2 = sl.evaluate(filled, prices)
+    # AAA: entry 98 (harga catat dari 'again' = 98 di m), High maks window=102 -> (102/98-1)*100; jual 101 (atau urutan sesuai m)
+    row = ev2.iloc[0]
+    exp_k = row["High maks (%)"] - (row["Harga jual aktual"] / row["Harga catat"] - 1) * 100
+    assert abs(row["Selisih High vs jual (poin %)"] - exp_k) < 1e-9
+    print("OK catatan sinyal: evaluasi, gabung, simpan, ringkasan, harga jual aktual")
 
 
 if __name__ == "__main__":
     test_simulate_matches_naive()
+    test_skenario_separuh_separuh()
     test_same_day_tp_sl_is_loss()
     test_engine_flow()
     test_presets_match_naive()
@@ -431,3 +500,4 @@ if __name__ == "__main__":
     test_align_baris_libur_dibuang_dan_celah_diisi()
     test_winrate_hari_sama_per_saham()
     test_signal_log()
+    test_high_d1()

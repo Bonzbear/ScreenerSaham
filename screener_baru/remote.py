@@ -11,10 +11,14 @@ Repo privat : isi juga DATA_TOKEN (token GitHub dengan akses baca ke repo itu).
 """
 from __future__ import annotations
 
+import datetime as dt
 import json
 import os
 import tempfile
+import threading
+import time
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import requests
 
@@ -25,6 +29,7 @@ META_FILE = CACHE_DIR / "meta.json"
 BASE_URL = os.environ.get("DATA_BASE_URL", "https://github.com")  # bisa diganti untuk pengujian lokal
 API_URL = os.environ.get("DATA_API_URL", "https://api.github.com")
 TIMEOUT = 60
+WIB = ZoneInfo("Asia/Jakarta")
 
 
 def _headers(token: str, octet: bool = False) -> dict:
@@ -102,3 +107,67 @@ def sync(repo: str, token: str = "") -> dict:
     except Exception as e:  # noqa: BLE001
         return {"meta": local, "downloaded": False, "error": f"Gagal mengunduh data dari GitHub: {e}"}
     return {"meta": remote, "downloaded": True, "error": None}
+
+
+# ----------------------------------------------------------------- pembaruan atas permintaan
+# Aplikasi (bukan pengunjung) meminta GitHub Actions menjalankan pembaru. Status dipegang di proses ini,
+# jadi semua pengunjung berbagi satu catatan dan satu kunci.
+_LOCK = threading.Lock()
+_STATE = {"last_request": 0.0, "last_error": 0.0}
+
+
+def parse_window(text: str, default=(dt.time(15, 0), dt.time(17, 15))):
+    """'15:00-17:15' -> (time, time). Salah format -> default."""
+    try:
+        a, b = text.split("-")
+        h1, m1 = map(int, a.strip().split(":"))
+        h2, m2 = map(int, b.strip().split(":"))
+        return dt.time(h1, m1), dt.time(h2, m2)
+    except Exception:  # noqa: BLE001
+        return default
+
+
+def dispatch(repo: str, token: str, workflow: str = "update-data.yml", ref: str = "main", inputs: dict | None = None) -> None:
+    """Minta GitHub menjalankan alur kerja (workflow_dispatch). Sukses = HTTP 204."""
+    r = requests.post(
+        f"{API_URL}/repos/{repo}/actions/workflows/{workflow}/dispatches",
+        headers={**_headers(token), "Accept": "application/vnd.github+json"},
+        json={"ref": ref, "inputs": inputs or {}},
+        timeout=TIMEOUT,
+    )
+    if r.status_code != 204:
+        raise RuntimeError(f"HTTP {r.status_code}: {r.text[:200]}")
+
+
+def request_update(repo: str, token: str, meta: dict | None, now: dt.datetime | None = None, *,
+                   min_age_min: float = 15, cooldown_min: float = 4, error_backoff_s: float = 60,
+                   window=(dt.time(15, 0), dt.time(17, 15)), days=(0, 1, 2, 3, 4),
+                   workflow: str = "update-data.yml", ref: str = "main") -> dict:
+    """Minta pembaruan HANYA bila: ada token, hari dan jam diizinkan, data belum final, umur data >= min_age_min,
+    dan belum ada permintaan dalam cooldown_min menit terakhir (oleh siapa pun). Mengembalikan {"status": ...}."""
+    now = now or dt.datetime.now(WIB)
+    if not token:
+        return {"status": "disabled"}
+    if not meta:
+        return {"status": "nodata"}
+    if now.weekday() not in days or not (window[0] <= now.time() <= window[1]):
+        return {"status": "outside_window"}
+    if meta.get("final") and meta.get("last_date") == now.date().isoformat():
+        return {"status": "final"}
+    age_min = (now.timestamp() - float(meta.get("updated_epoch", 0))) / 60
+    if age_min < min_age_min:
+        return {"status": "fresh", "age_min": age_min}
+    with _LOCK:  # sepuluh pengunjung bersamaan: hanya satu yang lolos sampai ke GitHub
+        t = time.time()
+        since = t - _STATE["last_request"]
+        if since < cooldown_min * 60:
+            return {"status": "in_progress", "since_s": since, "age_min": age_min}
+        if t - _STATE["last_error"] < error_backoff_s:
+            return {"status": "error_backoff", "age_min": age_min}
+        try:
+            dispatch(repo, token, workflow, ref, {"skip_if_fresh": "true"})
+        except Exception as e:  # noqa: BLE001
+            _STATE["last_error"] = t
+            return {"status": "error", "error": str(e), "age_min": age_min}
+        _STATE["last_request"] = t
+        return {"status": "requested", "age_min": age_min}

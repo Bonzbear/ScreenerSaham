@@ -114,6 +114,17 @@ def run(
                     else:
                         row[k] = None if pd.isna(v) else round(float(v), 2)
                 row["Bonus"] = ", ".join(bonus)
+                # HANYA informasi (untuk mengecek hasil secara manual); tidak dipakai untuk sinyal maupun backtest.
+                # Kosong bila hari bursa berikutnya belum ada datanya (mis. tanggal screener = hari terakhir).
+                nxt = raw.loc[raw.index > screen_date]
+                nxt = nxt[nxt["Volume"] > 0]
+                if len(nxt):
+                    hi = float(nxt["High"].iloc[0])
+                    row["High D+1"] = hi
+                    row["High D+1 (%)"] = round((hi / row["Harga"] - 1) * 100, 2)
+                else:
+                    row["High D+1"] = None
+                    row["High D+1 (%)"] = None
                 cands.append(row)
 
     trades = pd.concat(trade_frames, ignore_index=True) if trade_frames else pd.DataFrame(columns=TRADE_COLS_S)
